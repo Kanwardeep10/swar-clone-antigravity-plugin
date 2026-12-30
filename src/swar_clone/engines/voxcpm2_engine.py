@@ -110,6 +110,7 @@ class VoxCPM2Engine(TTSEngine):
         return model
 
     def synthesize_chunk(self, req: SynthesisRequest, out_wav: Path) -> tuple[Path, int]:
+        import time
         import numpy as np  # type: ignore
         import soundfile as sf  # type: ignore
 
@@ -121,10 +122,17 @@ class VoxCPM2Engine(TTSEngine):
         if req.style_prompt.strip() and not text.startswith("("):
             text = f"({req.style_prompt.strip()}){text}"
 
+        # Bound max_len tightly to text length (6.25 tokens/sec; avoids 4096-token ~11 min stalls)
+        bounded_max_len = min(240, max(50, int(len(req.text) * 1.4)))
+        steps = 10 if _should_enable_compile() else 6
+
         kwargs: dict[str, Any] = {
             "text": text,
             "cfg_value": cfg_value,
-            "inference_timesteps": 10,
+            "inference_timesteps": steps,
+            "max_len": bounded_max_len,
+            "retry_badcase": True,
+            "retry_badcase_max_times": 1,
         }
         if req.seed is not None:
             kwargs["seed"] = int(req.seed)
@@ -140,6 +148,11 @@ class VoxCPM2Engine(TTSEngine):
                 # Controllable isolated reference cloning (no transcript required)
                 kwargs["reference_wav_path"] = ref_str
 
+        t0 = time.monotonic()
+        print(
+            f"[voxcpm2] Generating chunk ({len(req.text)} chars, steps={steps}, max_len={bounded_max_len})...",
+            flush=True,
+        )
         wav = model.generate(**kwargs)
         if hasattr(wav, "detach"):
             wav = wav.detach().cpu().numpy()
@@ -148,4 +161,8 @@ class VoxCPM2Engine(TTSEngine):
         sr = int(getattr(getattr(model, "tts_model", None), "sample_rate", 48000))
         out_wav.parent.mkdir(parents=True, exist_ok=True)
         sf.write(str(out_wav), wav_arr, sr, subtype="PCM_16")
+        print(
+            f"[voxcpm2] Chunk ready ({len(wav_arr) / max(sr, 1):.1f}s audio) in {time.monotonic() - t0:.1f}s",
+            flush=True,
+        )
         return out_wav, sr

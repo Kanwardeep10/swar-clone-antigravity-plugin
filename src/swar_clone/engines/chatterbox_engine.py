@@ -7,6 +7,8 @@ Requires only 5–10 seconds of clean reference audio (no transcript needed).
 from __future__ import annotations
 
 import importlib.util
+import os
+import time
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +36,10 @@ class ChatterboxEngine(TTSEngine):
     def is_available(self) -> bool:
         return importlib.util.find_spec("chatterbox") is not None
 
+    def warmup(self) -> None:
+        """Eagerly load Chatterbox Multilingual V3 weights onto GPU at server startup."""
+        self._load_multilingual()
+
     def _load_multilingual(self) -> Any:
         if self._mtl_model is not None:
             return self._mtl_model
@@ -58,6 +64,8 @@ class ChatterboxEngine(TTSEngine):
 
     def _load_hindi_specialist(self) -> Any:
         """Load ResembleAI/Chatterbox-Multilingual-hi dedicated Hindi finetune if available."""
+        if os.environ.get("SWAR_CHATTERBOX_SINGLE_MODEL", "").strip().lower() in ("1", "true", "yes"):
+            return self._load_multilingual()
         if self._hi_model is not None:
             return self._hi_model
         if not self.config.chatterbox_use_hindi_checkpoint:
@@ -76,8 +84,9 @@ class ChatterboxEngine(TTSEngine):
             return self._load_multilingual()
 
     def synthesize_chunk(self, req: SynthesisRequest, out_wav: Path) -> tuple[Path, int]:
+        import numpy as np  # type: ignore
+        import soundfile as sf  # type: ignore
         import torch  # type: ignore
-        import torchaudio as ta  # type: ignore
 
         lang_id = "hi" if req.language in ("hi", "hinglish") else "en"
         if lang_id == "hi":
@@ -95,6 +104,11 @@ class ChatterboxEngine(TTSEngine):
             "cfg_weight": float(req.cfg_weight),
         }
 
+        t0 = time.monotonic()
+        print(
+            f"[chatterbox] Synthesizing {lang_id} chunk ({len(req.text)} chars) on {self._device}...",
+            flush=True,
+        )
         try:
             wav = model.generate(req.text, **kwargs)
         except TypeError:
@@ -102,10 +116,17 @@ class ChatterboxEngine(TTSEngine):
             kwargs.pop("language_id", None)
             wav = model.generate(req.text, **kwargs)
 
-        if wav.dim() == 1:
-            wav = wav.unsqueeze(0)
-        wav = wav.detach().cpu().float()
+        if hasattr(wav, "detach"):
+            wav_np = wav.detach().cpu().float().numpy()
+        else:
+            wav_np = np.asarray(wav, dtype=np.float32)
+        wav_np = np.asarray(wav_np, dtype=np.float32).squeeze()
+
         out_wav.parent.mkdir(parents=True, exist_ok=True)
         sr = int(getattr(model, "sr", 24000))
-        ta.save(str(out_wav), wav, sr)
+        sf.write(str(out_wav), wav_np, sr, subtype="PCM_16")
+        print(
+            f"[chatterbox] Chunk ready ({len(wav_np) / max(sr, 1):.1f}s audio) in {time.monotonic() - t0:.1f}s",
+            flush=True,
+        )
         return out_wav, sr
