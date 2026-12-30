@@ -27,10 +27,13 @@ DEFAULT_STUDIO_URL = "https://swar-clone-studio-690968536957.asia-south1.run.app
 
 def _get_config(args: argparse.Namespace) -> tuple[str, str]:
     base = (args.studio_url or os.environ.get("SWAR_STUDIO_URL") or DEFAULT_STUDIO_URL).rstrip("/")
-    api_key = os.environ.get("SWAR_STUDIO_API_KEY", "").strip()
+    api_key = (
+        os.environ.get("SWAR_STUDIO_RAW_KEY", "").strip()
+        or os.environ.get("SWAR_STUDIO_API_KEY", "").strip()
+    )
     if not api_key:
         print(
-            "ERROR: SWAR_STUDIO_API_KEY environment variable is not set.\n"
+            "ERROR: SWAR_STUDIO_RAW_KEY / SWAR_STUDIO_API_KEY environment variable is not set.\n"
             "Generate a personal Agent API Key in Swar Clone Studio -> Connect GPU & Plugin.",
             file=sys.stderr,
         )
