@@ -203,18 +203,23 @@ app.post("/api/synthesize", async (req, res) => {
     const norm = normalizeText(text, language, 240);
     const preferredClipLang = norm.targetLanguage === "en" ? "en" : "hi";
 
-    // Fetch clips owned by this user for this profile
-    const clipsSnap = await adminDb
-      .collection("voiceClips")
-      .where("ownerId", "==", uid)
-      .where("profileId", "==", profileId)
-      .get();
+    // Fetch clips directly by deterministic doc IDs (no composite index required)
+    const [hiSnap, enSnap] = await Promise.all([
+      adminDb.collection("voiceClips").doc(`${profileId}_hi`).get(),
+      adminDb.collection("voiceClips").doc(`${profileId}_en`).get(),
+    ]);
 
-    const clips = clipsSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
+    const hiClip =
+      hiSnap.exists && hiSnap.data()?.ownerId === uid
+        ? { id: hiSnap.id, ...hiSnap.data() }
+        : null;
+    const enClip =
+      enSnap.exists && enSnap.data()?.ownerId === uid
+        ? { id: enSnap.id, ...enSnap.data() }
+        : null;
+
     const chosenClip =
-      clips.find((c) => c.language === preferredClipLang) ||
-      clips.find((c) => c.language === "hi") ||
-      clips.find((c) => c.language === "en");
+      preferredClipLang === "en" ? enClip || hiClip : hiClip || enClip;
 
     if (!chosenClip) {
       return res.status(400).json({
