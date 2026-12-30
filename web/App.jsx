@@ -200,17 +200,33 @@ export default function App() {
   const [gpuHealthResult, setGpuHealthResult] = useState(null);
   const [isCheckingGpu, setIsCheckingGpu] = useState(false);
 
+  const colabNotebookUrl =
+    "https://colab.research.google.com/github/Kanwardeep10/swar-clone-antigravity-plugin/blob/main/notebooks/colab_gpu_server.ipynb";
   const standaloneUrl = useMemo(() => getStandaloneBrowserUrl(), []);
   const liveMcpUrl = useMemo(() => {
     if (typeof window === "undefined") return "";
     return `${window.location.origin}/mcp`;
   }, []);
 
-  // Redirect 127.0.0.1 -> localhost on load
+  // Redirect 127.0.0.1 -> localhost and support 1-click #gpuUrl=...&gpuToken=... connect link
   useEffect(() => {
     ensureLocalhostRedirect();
     if (isEmbeddedPreview()) {
       setShowOpenBrowserLink(true);
+    }
+    if (typeof window !== "undefined" && window.location.hash.includes("gpuUrl=")) {
+      const params = new URLSearchParams(window.location.hash.slice(1));
+      const hashUrl = (params.get("gpuUrl") || "").trim();
+      const hashToken = (params.get("gpuToken") || "").trim();
+      if (hashUrl.startsWith("https://")) {
+        setGpuUrlInput(hashUrl);
+        if (hashToken) setGpuTokenInput(hashToken);
+        window.history.replaceState(null, "", window.location.pathname + window.location.search);
+        setBanner({
+          type: "success",
+          text: "Colab GPU voice engine linked! Select your enrolled voice profile and click 'Generate in My Voice' to hear your real cloned voice.",
+        });
+      }
     }
   }, []);
 
@@ -709,13 +725,19 @@ export default function App() {
           text: `Generated ${synthData.durationSec}s of cloned audio using ${usedEngine} (${synthData.referenceClipLanguage === "hi" ? "Hindi" : "English"} reference clip).`,
         });
       } else {
-        // Save normalized script and guide user on connecting GPU / enrolling clip
-        playBrowserSpeechPreview(norm.normalizedText, norm.targetLanguage);
+        // Never play generic browser OS TTS as if it were the user's cloned voice
+        if (!selectedProfile || !hasEnrolledClip) {
+          setActiveTab("voices");
+          setBanner({
+            type: "error",
+            text: "Enroll at least one clean 6–14s Hindi or English recording of your voice in 'My Voices' first.",
+          });
+          return;
+        }
+        setActiveTab("connect");
         setBanner({
           type: "info",
-          text: !selectedProfile || !hasEnrolledClip
-            ? "Script normalized, saved, and previewed! Enroll your Hindi & English clips in 'My Voices' and connect a Colab/GPU engine to generate audio in your exact cloned voice."
-            : "Script normalized, saved, and previewed! Connect a free Colab or local GPU server in 'Connect GPU' to render audio in your exact cloned voice.",
+          text: "No GPU voice-cloning engine connected yet — click 'Launch Free Colab GPU' (takes ~2 min, $0) to run VoxCPM2 / Chatterbox on your real voice clip. Your script was saved to history.",
         });
       }
 
@@ -1181,6 +1203,38 @@ lora:
                   </div>
                 </div>
 
+                {/* GPU Connection Required Notice when no GPU is linked yet */}
+                {!(gpuUrlInput || selectedProfile?.remoteGpuUrl) && (
+                  <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/30 bg-amber-500/10 p-3.5 text-xs text-amber-100">
+                    <div>
+                      <div className="font-semibold text-amber-300">
+                        Connect Free GPU Engine to Clone Your Actual Voice
+                      </div>
+                      <p className="mt-0.5 text-amber-200/80">
+                        Real neural voice cloning (VoxCPM2 48 kHz / Chatterbox Multilingual / Maya 2 Native) runs on a GPU. Launch the free 2-minute Colab T4 GPU notebook and click its auto-connect link.
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                      <a
+                        href={colabNotebookUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-amber-400 px-3 py-1.5 font-semibold text-zinc-950 transition hover:bg-amber-300"
+                      >
+                        Launch Free Colab GPU
+                        <ExternalLink className="h-3.5 w-3.5" />
+                      </a>
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab("connect")}
+                        className="rounded-lg border border-amber-400/40 px-3 py-1.5 font-medium text-amber-200 hover:bg-amber-400/10"
+                      >
+                        Paste GPU URL
+                      </button>
+                    </div>
+                  </div>
+                )}
+
                 {/* Action Row */}
                 <div className="mt-5 flex flex-wrap items-center gap-3">
                   <button
@@ -1190,10 +1244,10 @@ lora:
                   >
                     <Wand2 className="h-4 w-4" />
                     {isSynthesizing
-                      ? "Generating Cloned Voice..."
+                      ? "Cloning Your Voice on GPU..."
                       : selectedProfile && selectedProfileClips.length > 0 && (gpuUrlInput || selectedProfile.remoteGpuUrl)
-                        ? "Generate in My Voice"
-                        : "Save & Preview Spoken Script"}
+                        ? "Generate in My Cloned Voice"
+                        : "Connect GPU to Generate Cloned Voice"}
                   </button>
 
                   {normPreview && (
@@ -1204,10 +1258,11 @@ lora:
                           normPreview.targetLanguage
                         )
                       }
-                      className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-700 bg-zinc-800 px-3.5 py-2.5 text-xs font-medium text-zinc-200 transition hover:bg-zinc-700"
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-700 bg-zinc-800 px-3.5 py-2.5 text-xs font-medium text-zinc-300 transition hover:bg-zinc-700"
+                      title="Reads only the normalized text using your device's generic voice (does not clone your voice)"
                     >
                       <Play className="h-3.5 w-3.5" />
-                      Quick Audition
+                      Check Text Only (System Voice — Not Cloned)
                     </button>
                   )}
                 </div>
@@ -1739,18 +1794,20 @@ lora:
                 <Radio className="h-4 w-4 text-emerald-400" />
                 Connect Free Colab / RunPod GPU Server
               </h2>
-              <p className="mb-4 text-xs leading-relaxed text-zinc-400">
-                Run{" "}
-                <a
-                  href="https://github.com/Kanwardeep10/swar-clone-antigravity-plugin/blob/main/notebooks/colab_gpu_server.ipynb"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="text-indigo-400 underline hover:text-indigo-300"
-                >
-                  notebooks/colab_gpu_server.ipynb
-                </a>{" "}
-                on a free Google Colab T4 GPU (or L4/A100 for Maya 2 Native), then paste your temporary HTTPS URL and session Bearer token here.
+              <p className="mb-3 text-xs leading-relaxed text-zinc-400">
+                Launch the free Google Colab T4 GPU notebook below (select{" "}
+                <strong className="text-zinc-200">Runtime → Change runtime type → T4 GPU</strong>, then{" "}
+                <strong className="text-zinc-200">Run all</strong>). Cell 5 prints a 1-click button that connects automatically, or paste the URL &amp; token manually below.
               </p>
+              <a
+                href={colabNotebookUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="mb-4 inline-flex items-center gap-2 rounded-xl bg-amber-400 px-4 py-2 text-xs font-semibold text-zinc-950 transition hover:bg-amber-300"
+              >
+                Open in Google Colab (Free T4 GPU)
+                <ExternalLink className="h-3.5 w-3.5" />
+              </a>
 
               <div className="space-y-3">
                 <div>

@@ -9,11 +9,30 @@ Supports:
 from __future__ import annotations
 
 import importlib.util
+import os
 from pathlib import Path
 from typing import Any
 
 from ..config import SwarConfig
 from .base import SynthesisRequest, TTSEngine
+
+
+def _should_enable_compile() -> bool:
+    """Disable torch.compile on older GPUs (e.g. Colab T4 sm_75) where Triton stalls."""
+    env_flag = os.environ.get("SWAR_VOXCPM_OPTIMIZE", "").strip().lower()
+    if env_flag in ("0", "false", "no"):
+        return False
+    if env_flag in ("1", "true", "yes"):
+        return True
+    try:
+        import torch  # type: ignore
+
+        if torch.cuda.is_available():
+            major, _ = torch.cuda.get_device_capability(0)
+            return major >= 8  # Ampere (A100/L4/RTX 30xx+) only; T4 is 7.5
+    except Exception:
+        pass
+    return False
 
 
 class VoxCPM2Engine(TTSEngine):
@@ -43,11 +62,17 @@ class VoxCPM2Engine(TTSEngine):
 
         kwargs: dict[str, Any] = {
             "load_denoiser": bool(self.config.voxcpm2_load_denoiser),
+            "optimize": _should_enable_compile(),
         }
         if lora_path is not None:
             kwargs["lora_weights_path"] = str(lora_path)
 
-        model = VoxCPM.from_pretrained(self.config.voxcpm2_model_id, **kwargs)
+        try:
+            model = VoxCPM.from_pretrained(self.config.voxcpm2_model_id, **kwargs)
+        except TypeError:
+            kwargs.pop("optimize", None)
+            model = VoxCPM.from_pretrained(self.config.voxcpm2_model_id, **kwargs)
+
         self._models[cache_key] = model
         return model
 
