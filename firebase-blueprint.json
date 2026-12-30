@@ -1,0 +1,316 @@
+{
+  "entities": {
+    "VoiceProfile": {
+      "title": "Voice Profile",
+      "description": "A user's bilingual Hindi & English voice cloning profile.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Authenticated user UID who owns this voice profile.",
+          "maxLength": 128
+        },
+        "voiceSlug": {
+          "type": "string",
+          "description": "URL-safe voice identifier used in CLI and API calls.",
+          "maxLength": 48,
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,47}$"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Human-friendly speaker label.",
+          "maxLength": 80
+        },
+        "preferredEngine": {
+          "type": "string",
+          "description": "Preferred open-source TTS engine: auto, chatterbox, maya2, or voxcpm2.",
+          "maxLength": 20
+        },
+        "styleNotes": {
+          "type": "string",
+          "description": "Optional tone/pacing notes for voice styling.",
+          "maxLength": 240
+        },
+        "consentConfirmed": {
+          "type": "boolean",
+          "description": "Explicit confirmation that the speaker owns or consented to this voice clone."
+        },
+        "hasHiClip": {
+          "type": "boolean",
+          "description": "Whether a Hindi reference clip is enrolled."
+        },
+        "hasEnClip": {
+          "type": "boolean",
+          "description": "Whether an English reference clip is enrolled."
+        },
+        "remoteGpuUrl": {
+          "type": "string",
+          "description": "Optional HTTPS URL of the user's remote Colab/RunPod/GPU synthesis server.",
+          "maxLength": 300
+        },
+        "createdAt": {
+          "type": "string",
+          "description": "ISO-8601 creation timestamp.",
+          "maxLength": 40
+        },
+        "updatedAt": {
+          "type": "string",
+          "description": "ISO-8601 last update timestamp.",
+          "maxLength": 40
+        }
+      },
+      "required": [
+        "ownerId",
+        "voiceSlug",
+        "displayName",
+        "preferredEngine",
+        "consentConfirmed",
+        "hasHiClip",
+        "hasEnClip",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "VoiceClip": {
+      "title": "Voice Clip",
+      "description": "A cleaned Hindi or English reference audio sample and transcript linked to a voice profile.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Authenticated user UID who owns this clip.",
+          "maxLength": 128
+        },
+        "profileId": {
+          "type": "string",
+          "description": "Document ID of the parent voiceProfile.",
+          "maxLength": 128
+        },
+        "language": {
+          "type": "string",
+          "description": "Clip language code: hi or en.",
+          "maxLength": 8
+        },
+        "transcript": {
+          "type": "string",
+          "description": "Exact spoken transcript of the reference clip.",
+          "maxLength": 1200
+        },
+        "durationSec": {
+          "type": "number",
+          "description": "Audio duration in seconds."
+        },
+        "sampleRate": {
+          "type": "number",
+          "description": "Sample rate in Hz."
+        },
+        "rmsDbfs": {
+          "type": "number",
+          "description": "Average loudness in dBFS."
+        },
+        "peakDbfs": {
+          "type": "number",
+          "description": "Peak amplitude in dBFS."
+        },
+        "clippingRatio": {
+          "type": "number",
+          "description": "Fraction of clipped samples (0 to 1)."
+        },
+        "silenceRatio": {
+          "type": "number",
+          "description": "Fraction of silent frames (0 to 1)."
+        },
+        "qualityPassed": {
+          "type": "boolean",
+          "description": "Whether the recording passed minimum cloning quality diagnostics."
+        },
+        "mimeType": {
+          "type": "string",
+          "description": "MIME type of the stored reference audio.",
+          "maxLength": 40
+        },
+        "audioBase64": {
+          "type": "string",
+          "description": "Base64-encoded mono WAV clip (capped under 600 KB for fast inference).",
+          "maxLength": 650000
+        },
+        "createdAt": {
+          "type": "string",
+          "description": "ISO-8601 creation timestamp.",
+          "maxLength": 40
+        },
+        "updatedAt": {
+          "type": "string",
+          "description": "ISO-8601 last update timestamp.",
+          "maxLength": 40
+        }
+      },
+      "required": [
+        "ownerId",
+        "profileId",
+        "language",
+        "transcript",
+        "durationSec",
+        "sampleRate",
+        "qualityPassed",
+        "mimeType",
+        "audioBase64",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SpeechGeneration": {
+      "title": "Speech Generation",
+      "description": "A Hindi, English, or Hinglish text-to-speech script and generation record.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Authenticated user UID.",
+          "maxLength": 128
+        },
+        "profileId": {
+          "type": "string",
+          "description": "Associated voice profile ID.",
+          "maxLength": 128
+        },
+        "voiceName": {
+          "type": "string",
+          "description": "Display name of the voice used.",
+          "maxLength": 80
+        },
+        "originalText": {
+          "type": "string",
+          "description": "Raw input script provided by the user.",
+          "maxLength": 4000
+        },
+        "normalizedText": {
+          "type": "string",
+          "description": "Spoken-word normalized Hindi/English/Hinglish text.",
+          "maxLength": 6000
+        },
+        "detectedLanguage": {
+          "type": "string",
+          "description": "Auto-detected language (hi, en, hinglish).",
+          "maxLength": 16
+        },
+        "targetLanguage": {
+          "type": "string",
+          "description": "Target output language (hi, en, hinglish).",
+          "maxLength": 16
+        },
+        "chunksCount": {
+          "type": "number",
+          "description": "Number of sentence chunks produced."
+        },
+        "engineUsed": {
+          "type": "string",
+          "description": "Engine mode used for generation.",
+          "maxLength": 32
+        },
+        "exaggeration": {
+          "type": "number",
+          "description": "Expression intensity (0.0 to 1.0)."
+        },
+        "cfgWeight": {
+          "type": "number",
+          "description": "Pacing / CFG adherence weight (0.0 to 1.0)."
+        },
+        "stylePrompt": {
+          "type": "string",
+          "description": "Optional natural-language style prompt.",
+          "maxLength": 200
+        },
+        "status": {
+          "type": "string",
+          "description": "Status: previewed or synthesized.",
+          "maxLength": 24
+        },
+        "createdAt": {
+          "type": "string",
+          "description": "ISO-8601 creation timestamp.",
+          "maxLength": 40
+        }
+      },
+      "required": [
+        "ownerId",
+        "profileId",
+        "voiceName",
+        "originalText",
+        "normalizedText",
+        "detectedLanguage",
+        "targetLanguage",
+        "chunksCount",
+        "engineUsed",
+        "status",
+        "createdAt"
+      ]
+    },
+    "LoraPlan": {
+      "title": "LoRA Recording Plan",
+      "description": "Tracks a user's 5–15 minute bilingual recording checklist for near-exact LoRA fine-tuning.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Authenticated user UID.",
+          "maxLength": 128
+        },
+        "profileId": {
+          "type": "string",
+          "description": "Target voice profile ID.",
+          "maxLength": 128
+        },
+        "targetEngine": {
+          "type": "string",
+          "description": "Target fine-tuning engine: voxcpm2 or chatterbox.",
+          "maxLength": 20
+        },
+        "completedPromptIds": {
+          "type": "array",
+          "description": "List of completed bilingual prompt IDs."
+        },
+        "totalSecondsRecorded": {
+          "type": "number",
+          "description": "Estimated usable speech duration recorded so far."
+        },
+        "notes": {
+          "type": "string",
+          "description": "Recording environment and microphone notes.",
+          "maxLength": 500
+        },
+        "updatedAt": {
+          "type": "string",
+          "description": "ISO-8601 last update timestamp.",
+          "maxLength": 40
+        }
+      },
+      "required": [
+        "ownerId",
+        "profileId",
+        "targetEngine",
+        "completedPromptIds",
+        "totalSecondsRecorded",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/voiceProfiles/{profileId}": {
+      "schema": "VoiceProfile",
+      "description": "Bilingual voice profiles owned by individual users."
+    },
+    "/voiceClips/{clipId}": {
+      "schema": "VoiceClip",
+      "description": "Cleaned Hindi and English voice reference audio clips and transcripts."
+    },
+    "/speechGenerations/{generationId}": {
+      "schema": "SpeechGeneration",
+      "description": "Saved Hindi, English, and Hinglish text-to-speech scripts and generation history."
+    },
+    "/loraPlans/{planId}": {
+      "schema": "LoraPlan",
+      "description": "Bilingual recording checklist progress for near-exact LoRA voice fine-tuning."
+    }
+  }
+}
