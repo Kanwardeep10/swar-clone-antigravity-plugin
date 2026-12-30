@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import math
 import os
@@ -263,6 +264,58 @@ def test_synthesizer_and_remote_gpu_roundtrip(tmp_path: Path) -> None:
         with urllib.request.urlopen(cors_req, timeout=5) as cors_resp:
             assert cors_resp.status == 200
             assert cors_resp.headers.get("access-control-allow-origin") == studio_origin
+
+        # Verify async job queue (/v1/clone/jobs -> poll -> binary /audio)
+        ref_b64 = base64.b64encode(ref_wav.read_bytes()).decode("ascii")
+        job_req = urllib.request.Request(
+            f"{base_url}/v1/clone/jobs",
+            data=json.dumps(
+                {
+                    "text": "Hello from async job queue!",
+                    "language": "en",
+                    "voice_id": "kanwar",
+                    "ref_audio_b64": ref_b64,
+                    "ref_text": "Hello",
+                    "ref_language": "en",
+                    "normalize": False,
+                }
+            ).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {token}",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(job_req, timeout=5) as jresp:
+            assert jresp.status == 202
+            job_info = json.loads(jresp.read().decode("utf-8"))
+        job_id = job_info["job_id"]
+
+        for _ in range(40):
+            poll_req = urllib.request.Request(
+                f"{base_url}/v1/clone/jobs/{job_id}",
+                headers={"Authorization": f"Bearer {token}"},
+                method="GET",
+            )
+            with urllib.request.urlopen(poll_req, timeout=5) as presp:
+                status_data = json.loads(presp.read().decode("utf-8"))
+            if status_data["status"] == "completed":
+                break
+            assert status_data["status"] != "failed", status_data.get("error")
+            time.sleep(0.05)
+        else:
+            raise AssertionError("Async clone job did not complete in time")
+
+        audio_req = urllib.request.Request(
+            f"{base_url}/v1/clone/jobs/{job_id}/audio",
+            headers={"Authorization": f"Bearer {token}"},
+            method="GET",
+        )
+        with urllib.request.urlopen(audio_req, timeout=5) as aresp:
+            assert aresp.status == 200
+            wav_bytes = aresp.read()
+            assert wav_bytes[:4] == b"RIFF"
+            assert float(aresp.headers.get("x-duration-sec", "0")) > 0.1
     finally:
         server.should_exit = True
         thread.join(timeout=5)

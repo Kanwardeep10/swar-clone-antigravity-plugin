@@ -81,11 +81,18 @@ def create_app(
         expose_headers=["X-Sample-Rate", "X-Duration-Sec", "X-Engine"],
     )
 
+    import secrets
+    import threading
+    import time
+
     cfg = SwarConfig.load(base_dir)
     store = VoiceStore(base_dir)
     synth = VoiceSynthesizer(config=cfg, store=store, data_dir=base_dir)
     mcp_registry = MCPToolRegistry(data_dir=base_dir, custom_engine=custom_engine)
     engine_cache: dict[str, TTSEngine] = {}
+    synth_lock = threading.Lock()
+    jobs_lock = threading.Lock()
+    jobs: dict[str, dict[str, Any]] = {}
 
     def verify_auth(authorization: str | None = Header(default=None)) -> None:
         if not expected_token:
@@ -126,6 +133,105 @@ def create_app(
             print(f"[swar-clone-server] Warning during preload: {exc}", file=sys.stderr, flush=True)
             traceback.print_exc()
 
+    def _prune_jobs() -> None:
+        now = time.monotonic()
+        with jobs_lock:
+            expired = [jid for jid, j in jobs.items() if now - j["created_at"] > 900]
+            for jid in expired:
+                jobs.pop(jid, None)
+            if len(jobs) > 20:
+                oldest = sorted(jobs.items(), key=lambda kv: kv[1]["created_at"])[: len(jobs) - 20]
+                for jid, _ in oldest:
+                    jobs.pop(jid, None)
+
+    def _prepare_clone_inputs(payload: dict[str, Any]) -> tuple[list[str], str, TTSEngine]:
+        text = str(payload.get("text", "")).strip()
+        if not text:
+            raise HTTPException(status_code=400, detail="'text' is required.")
+
+        lang_req = str(payload.get("language", "auto")).lower()
+        do_norm = bool(payload.get("normalize", True))
+        if do_norm:
+            norm = normalize_text(text, language=lang_req, max_chunk_chars=cfg.max_chunk_chars)
+            chunks = norm.chunks
+            target_lang = norm.target_language
+        else:
+            target_lang = detect_language(text) if lang_req == "auto" else lang_req
+            chunks = chunk_text(text, max_chars=cfg.max_chunk_chars)
+
+        engine = _get_engine(str(payload.get("engine", "auto")), target_lang)
+        return chunks, target_lang, engine
+
+    def _execute_clone_synthesis(
+        payload: dict[str, Any],
+        chunks: list[str],
+        target_lang: str,
+        engine: TTSEngine,
+        progress_cb: Any = None,
+    ) -> dict[str, Any]:
+        voice_id = str(payload.get("voice_id", "ephemeral"))
+        ref_b64 = str(payload.get("ref_audio_b64", "")).strip()
+        ref_text = str(payload.get("ref_text", ""))
+        ref_lang = str(payload.get("ref_language", target_lang))
+        fmt = str(payload.get("response_format", "wav")).lower()
+
+        with synth_lock:
+            with tempfile.TemporaryDirectory(prefix="swar_remote_") as tmp_str:
+                tmp_dir = Path(tmp_str)
+                if ref_b64:
+                    ref_path = tmp_dir / "ref.wav"
+                    ref_path.write_bytes(base64.b64decode(ref_b64))
+                else:
+                    try:
+                        profile = store.get_voice(voice_id)
+                    except FileNotFoundError as exc:
+                        raise HTTPException(status_code=404, detail=str(exc)) from exc
+                    clip = profile.select_clip_for_language(target_lang)
+                    ref_path = Path(clip.audio_path)
+                    if not ref_text:
+                        ref_text = clip.transcript
+                    ref_lang = clip.language
+
+                chunk_wavs: list[Path] = []
+                sr = 24000
+                total_chunks = len(chunks)
+                for idx, chunk in enumerate(chunks):
+                    if progress_cb:
+                        progress_cb(idx + 1, total_chunks, f"Synthesizing chunk {idx + 1}/{total_chunks}")
+                    chunk_out = tmp_dir / f"c_{idx:04d}.wav"
+                    req = SynthesisRequest(
+                        text=chunk,
+                        language=target_lang,
+                        voice_id=voice_id,
+                        ref_audio_path=ref_path,
+                        ref_text=ref_text,
+                        ref_language=ref_lang,
+                        exaggeration=float(payload.get("exaggeration", 0.5)),
+                        cfg_weight=float(payload.get("cfg_weight", 0.5)),
+                        style_prompt=str(payload.get("style_prompt", "")),
+                        seed=int(payload["seed"]) if payload.get("seed") is not None else None,
+                    )
+                    wav_p, sr = engine.synthesize_chunk(req, chunk_out)
+                    chunk_wavs.append(wav_p)
+
+                if progress_cb:
+                    progress_cb(total_chunks, total_chunks, "Stitching audio")
+                stitched = tmp_dir / "stitched.wav"
+                _, sr, duration_sec = stitch_wav_files(chunk_wavs, stitched)
+                final_file = tmp_dir / f"final.{fmt}"
+                export_audio_format(stitched, final_file, audio_format=fmt)
+                audio_bytes = final_file.read_bytes()
+
+        return {
+            "audio_bytes": audio_bytes,
+            "media_type": "audio/mpeg" if fmt == "mp3" else "audio/wav",
+            "sample_rate": sr,
+            "duration_sec": duration_sec,
+            "engine": engine.name,
+            "language": target_lang,
+            "ref_language": ref_lang,
+        }
+
     @app.get("/health")
     def health() -> dict[str, Any]:
         return {
@@ -135,6 +241,7 @@ def create_app(
             "engines": detect_installed_engines(cfg),
             "loaded_engines": list(engine_cache.keys()),
             "auth_enabled": bool(expected_token),
+            "async_jobs": True,
         }
 
     @app.get("/v1/voices", dependencies=[Depends(verify_auth)])
@@ -173,70 +280,127 @@ def create_app(
     def delete_voice_api(voice_id: str) -> dict[str, Any]:
         return {"voice_id": voice_id, "deleted": store.delete_voice(voice_id)}
 
+    @app.post("/v1/clone/jobs", dependencies=[Depends(verify_auth)], response_model=None)
+    def create_clone_job(payload: dict[str, Any]) -> Any:
+        """Start an async voice-cloning job (instant 202 response; immune to 30s tunnel timeouts)."""
+        _prune_jobs()
+        chunks, target_lang, engine = _prepare_clone_inputs(payload)
+        job_id = secrets.token_hex(12)
+        job_state: dict[str, Any] = {
+            "job_id": job_id,
+            "status": "queued",
+            "stage": f"Queued ({len(chunks)} chunk{'s' if len(chunks) != 1 else ''})",
+            "current_chunk": 0,
+            "total_chunks": len(chunks),
+            "engine": engine.name,
+            "language": target_lang,
+            "created_at": time.monotonic(),
+            "finished_at": None,
+            "result": None,
+            "error": None,
+        }
+        with jobs_lock:
+            jobs[job_id] = job_state
+
+        def _worker() -> None:
+            def _on_progress(cur: int, tot: int, stage: str) -> None:
+                with jobs_lock:
+                    job_state["status"] = "running"
+                    job_state["current_chunk"] = cur
+                    job_state["total_chunks"] = tot
+                    job_state["stage"] = stage
+
+            try:
+                with jobs_lock:
+                    job_state["status"] = "running"
+                    job_state["stage"] = f"Synthesizing chunk 1/{len(chunks)}"
+                res = _execute_clone_synthesis(
+                    payload=payload,
+                    chunks=chunks,
+                    target_lang=target_lang,
+                    engine=engine,
+                    progress_cb=_on_progress,
+                )
+                with jobs_lock:
+                    job_state["status"] = "completed"
+                    job_state["stage"] = "Completed"
+                    job_state["result"] = res
+                    job_state["finished_at"] = time.monotonic()
+            except HTTPException as exc:
+                with jobs_lock:
+                    job_state["status"] = "failed"
+                    job_state["error"] = str(exc.detail)
+                    job_state["finished_at"] = time.monotonic()
+            except Exception as exc:
+                traceback.print_exc()
+                with jobs_lock:
+                    job_state["status"] = "failed"
+                    job_state["error"] = f"{engine.name} synthesis error: {exc}"
+                    job_state["finished_at"] = time.monotonic()
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return JSONResponse(
+            status_code=202,
+            content={
+                "job_id": job_id,
+                "status": "queued",
+                "total_chunks": len(chunks),
+                "engine": engine.name,
+                "language": target_lang,
+            },
+        )
+
+    @app.get("/v1/clone/jobs/{job_id}", dependencies=[Depends(verify_auth)])
+    def get_clone_job_status(job_id: str) -> dict[str, Any]:
+        with jobs_lock:
+            job = jobs.get(job_id)
+            if not job:
+                raise HTTPException(status_code=404, detail="Synthesis job not found or expired.")
+            elapsed = round((job["finished_at"] or time.monotonic()) - job["created_at"], 1)
+            out: dict[str, Any] = {
+                "job_id": job_id,
+                "status": job["status"],
+                "stage": job["stage"],
+                "current_chunk": job["current_chunk"],
+                "total_chunks": job["total_chunks"],
+                "elapsed_sec": elapsed,
+                "engine": job["engine"],
+                "language": job["language"],
+                "error": job["error"],
+            }
+            if job["status"] == "completed" and job["result"]:
+                res = job["result"]
+                out["sample_rate"] = res["sample_rate"]
+                out["duration_sec"] = res["duration_sec"]
+                out["engine"] = res["engine"]
+                out["reference_clip_language"] = res["ref_language"]
+                out["mime_type"] = res["media_type"]
+            return out
+
+    @app.get("/v1/clone/jobs/{job_id}/audio", dependencies=[Depends(verify_auth)], response_model=None)
+    def get_clone_job_audio(job_id: str) -> Any:
+        with jobs_lock:
+            job = jobs.get(job_id)
+            if not job:
+                raise HTTPException(status_code=404, detail="Synthesis job not found or expired.")
+            if job["status"] != "completed" or not job["result"]:
+                raise HTTPException(status_code=409, detail=f"Job status is '{job['status']}', audio not ready.")
+            res = job["result"]
+        return Response(
+            content=res["audio_bytes"],
+            media_type=res["media_type"],
+            headers={
+                "X-Sample-Rate": str(res["sample_rate"]),
+                "X-Duration-Sec": str(res["duration_sec"]),
+                "X-Engine": str(res["engine"]),
+            },
+        )
+
     @app.post("/v1/clone/speak", dependencies=[Depends(verify_auth)], response_model=None)
     def clone_speak(payload: dict[str, Any]) -> Any:
-        text = str(payload.get("text", "")).strip()
-        if not text:
-            raise HTTPException(status_code=400, detail="'text' is required.")
-
-        lang_req = str(payload.get("language", "auto")).lower()
-        do_norm = bool(payload.get("normalize", True))
-        if do_norm:
-            norm = normalize_text(text, language=lang_req, max_chunk_chars=cfg.max_chunk_chars)
-            chunks = norm.chunks
-            target_lang = norm.target_language
-        else:
-            target_lang = detect_language(text) if lang_req == "auto" else lang_req
-            chunks = chunk_text(text, max_chars=cfg.max_chunk_chars)
-
-        engine = _get_engine(str(payload.get("engine", "auto")), target_lang)
-        voice_id = str(payload.get("voice_id", "ephemeral"))
-        ref_b64 = str(payload.get("ref_audio_b64", "")).strip()
-        ref_text = str(payload.get("ref_text", ""))
-        ref_lang = str(payload.get("ref_language", target_lang))
-
+        chunks, target_lang, engine = _prepare_clone_inputs(payload)
         try:
-            with tempfile.TemporaryDirectory(prefix="swar_remote_") as tmp_str:
-                tmp_dir = Path(tmp_str)
-                if ref_b64:
-                    ref_path = tmp_dir / "ref.wav"
-                    ref_path.write_bytes(base64.b64decode(ref_b64))
-                else:
-                    try:
-                        profile = store.get_voice(voice_id)
-                    except FileNotFoundError as exc:
-                        raise HTTPException(status_code=404, detail=str(exc)) from exc
-                    clip = profile.select_clip_for_language(target_lang)
-                    ref_path = Path(clip.audio_path)
-                    if not ref_text:
-                        ref_text = clip.transcript
-                    ref_lang = clip.language
-
-                chunk_wavs: list[Path] = []
-                sr = 24000
-                for idx, chunk in enumerate(chunks):
-                    chunk_out = tmp_dir / f"c_{idx:04d}.wav"
-                    req = SynthesisRequest(
-                        text=chunk,
-                        language=target_lang,
-                        voice_id=voice_id,
-                        ref_audio_path=ref_path,
-                        ref_text=ref_text,
-                        ref_language=ref_lang,
-                        exaggeration=float(payload.get("exaggeration", 0.5)),
-                        cfg_weight=float(payload.get("cfg_weight", 0.5)),
-                        style_prompt=str(payload.get("style_prompt", "")),
-                        seed=int(payload["seed"]) if payload.get("seed") is not None else None,
-                    )
-                    wav_p, sr = engine.synthesize_chunk(req, chunk_out)
-                    chunk_wavs.append(wav_p)
-
-                stitched = tmp_dir / "stitched.wav"
-                _, sr, duration_sec = stitch_wav_files(chunk_wavs, stitched)
-                fmt = str(payload.get("response_format", "wav")).lower()
-                final_file = tmp_dir / f"final.{fmt}"
-                export_audio_format(stitched, final_file, audio_format=fmt)
-                audio_bytes = final_file.read_bytes()
+            res = _execute_clone_synthesis(payload, chunks, target_lang, engine)
         except HTTPException:
             raise
         except Exception as exc:
@@ -249,21 +413,20 @@ def create_app(
         if payload.get("return_json"):
             return JSONResponse(
                 {
-                    "audio_b64": base64.b64encode(audio_bytes).decode("ascii"),
-                    "sample_rate": sr,
-                    "duration_sec": duration_sec,
-                    "engine": engine.name,
-                    "language": target_lang,
+                    "audio_b64": base64.b64encode(res["audio_bytes"]).decode("ascii"),
+                    "sample_rate": res["sample_rate"],
+                    "duration_sec": res["duration_sec"],
+                    "engine": res["engine"],
+                    "language": res["language"],
                 }
             )
-        media = "audio/mpeg" if fmt == "mp3" else "audio/wav"
         return Response(
-            content=audio_bytes,
-            media_type=media,
+            content=res["audio_bytes"],
+            media_type=res["media_type"],
             headers={
-                "X-Sample-Rate": str(sr),
-                "X-Duration-Sec": str(duration_sec),
-                "X-Engine": engine.name,
+                "X-Sample-Rate": str(res["sample_rate"]),
+                "X-Duration-Sec": str(res["duration_sec"]),
+                "X-Engine": str(res["engine"]),
             },
         )
 

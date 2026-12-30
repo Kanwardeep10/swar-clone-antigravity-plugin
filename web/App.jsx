@@ -174,6 +174,7 @@ export default function App() {
   const [normPreview, setNormPreview] = useState(null);
   const [isNormalizing, setIsNormalizing] = useState(false);
   const [isSynthesizing, setIsSynthesizing] = useState(false);
+  const [synthProgress, setSynthProgress] = useState("");
   const [generatedAudioUrl, setGeneratedAudioUrl] = useState("");
   const [generatedMeta, setGeneratedMeta] = useState(null);
 
@@ -708,6 +709,7 @@ export default function App() {
         const chosenClip = preferredClipLang === "en" ? enClip || hiClip : hiClip || enClip;
 
         let synthData = null;
+        let audioObjectUrl = "";
         let shouldFallbackToProxy = false;
 
         if (chosenClip?.audioBase64 && cleanGpuUrl.startsWith("https://")) {
@@ -715,53 +717,155 @@ export default function App() {
             "Content-Type": "application/json",
             Accept: "application/json",
           };
+          const authOnlyHeaders = { Accept: "application/json" };
           if (gpuTokenInput.trim()) {
             directHeaders.Authorization = `Bearer ${gpuTokenInput.trim()}`;
+            authOnlyHeaders.Authorization = `Bearer ${gpuTokenInput.trim()}`;
           }
-          const controller = new AbortController();
-          const timer = setTimeout(() => controller.abort(), 180000);
+          const clonePayload = {
+            text: norm.normalizedText,
+            language: norm.targetLanguage,
+            voice_id: selectedProfile.voiceSlug || selectedProfile.id,
+            engine:
+              engineChoice === "auto"
+                ? selectedProfile.preferredEngine || "auto"
+                : engineChoice,
+            ref_audio_b64: chosenClip.audioBase64,
+            ref_text: chosenClip.transcript || "",
+            ref_language: chosenClip.language || preferredClipLang,
+            exaggeration: Math.max(0, Math.min(1, exaggeration)),
+            cfg_weight: Math.max(0, Math.min(1, cfgWeight)),
+            style_prompt: stylePrompt.trim() || selectedProfile.styleNotes || "",
+            normalize: false,
+            return_json: true,
+          };
+
+          let useLegacySyncSpeak = false;
+          setSynthProgress("Submitting job to GPU...");
           try {
-            const directRes = await fetch(`${cleanGpuUrl}/v1/clone/speak`, {
+            // 1. Submit async job (responds in ~50ms — immune to 30s tunnel idle timeouts!)
+            const submitRes = await fetch(`${cleanGpuUrl}/v1/clone/jobs`, {
               method: "POST",
               headers: directHeaders,
-              body: JSON.stringify({
-                text: norm.normalizedText,
-                language: norm.targetLanguage,
-                voice_id: selectedProfile.voiceSlug || selectedProfile.id,
-                engine:
-                  engineChoice === "auto"
-                    ? selectedProfile.preferredEngine || "auto"
-                    : engineChoice,
-                ref_audio_b64: chosenClip.audioBase64,
-                ref_text: chosenClip.transcript || "",
-                ref_language: chosenClip.language || preferredClipLang,
-                exaggeration: Math.max(0, Math.min(1, exaggeration)),
-                cfg_weight: Math.max(0, Math.min(1, cfgWeight)),
-                style_prompt: stylePrompt.trim() || selectedProfile.styleNotes || "",
-                normalize: false,
-                return_json: true,
-              }),
-              signal: controller.signal,
+              body: JSON.stringify(clonePayload),
             });
-            if (!directRes.ok) {
-              const detail = await directRes.text();
+
+            if (submitRes.status === 404) {
+              useLegacySyncSpeak = true;
+            } else if (!submitRes.ok) {
+              const detail = await submitRes.text();
               throw new Error(
-                `GPU engine returned HTTP ${directRes.status}: ${detail.slice(0, 300)}`
+                `GPU engine returned HTTP ${submitRes.status}: ${detail.slice(0, 300)}`
               );
+            } else {
+              const { job_id: jobId, total_chunks: totalChunks } = await submitRes.json();
+              setSynthProgress(
+                `Cloning on GPU (chunk 1/${totalChunks || 1})...`
+              );
+
+              // 2. Poll lightweight status every 2s (up to 4 minutes total)
+              const pollDeadline = Date.now() + 240000;
+              let finalJob = null;
+              let consecutivePollErrors = 0;
+
+              while (Date.now() < pollDeadline) {
+                await new Promise((r) => setTimeout(r, 2000));
+                try {
+                  const pollRes = await fetch(`${cleanGpuUrl}/v1/clone/jobs/${jobId}`, {
+                    method: "GET",
+                    headers: authOnlyHeaders,
+                  });
+                  if (!pollRes.ok) {
+                    const detail = await pollRes.text();
+                    throw new Error(`GPU job check returned HTTP ${pollRes.status}: ${detail.slice(0, 200)}`);
+                  }
+                  const jobInfo = await pollRes.json();
+                  consecutivePollErrors = 0;
+
+                  if (jobInfo.status === "completed") {
+                    finalJob = jobInfo;
+                    break;
+                  }
+                  if (jobInfo.status === "failed") {
+                    throw new Error(jobInfo.error || "Voice synthesis failed on GPU.");
+                  }
+                  const secs = Math.round(Number(jobInfo.elapsed_sec || 0));
+                  setSynthProgress(
+                    `${jobInfo.stage || "Cloning on GPU"} (${secs}s)...`
+                  );
+                } catch (pollErr) {
+                  if (pollErr instanceof TypeError && consecutivePollErrors < 4) {
+                    consecutivePollErrors += 1;
+                    continue;
+                  }
+                  throw pollErr;
+                }
+              }
+
+              if (!finalJob) {
+                throw new Error(
+                  "GPU synthesis timed out after 4 minutes. Try a shorter script or check your Colab tab."
+                );
+              }
+
+              // 3. Download raw binary WAV directly (no base64 bloat)
+              setSynthProgress("Downloading cloned audio...");
+              const audioRes = await fetch(`${cleanGpuUrl}/v1/clone/jobs/${jobId}/audio`, {
+                method: "GET",
+                headers: {
+                  ...authOnlyHeaders,
+                  Accept: "audio/wav, audio/mpeg, */*",
+                },
+              });
+              if (!audioRes.ok) {
+                throw new Error(`Failed to download generated audio (HTTP ${audioRes.status}).`);
+              }
+              const audioBlob = await audioRes.blob();
+              audioObjectUrl = URL.createObjectURL(audioBlob);
+              synthData = {
+                mimeType: finalJob.mime_type || "audio/wav",
+                sampleRate: Number(finalJob.sample_rate || 24000),
+                durationSec: Number(finalJob.duration_sec || 0),
+                engineUsed: String(finalJob.engine || engineChoice),
+                referenceClipLanguage:
+                  finalJob.reference_clip_language || chosenClip.language || preferredClipLang,
+              };
             }
-            const directJson = await directRes.json();
-            synthData = {
-              audioBase64: directJson.audio_b64,
-              mimeType: "audio/wav",
-              sampleRate: Number(directJson.sample_rate || 24000),
-              durationSec: Number(directJson.duration_sec || 0),
-              engineUsed: String(directJson.engine || engineChoice),
-              referenceClipLanguage: chosenClip.language || preferredClipLang,
-            };
+
+            if (useLegacySyncSpeak) {
+              setSynthProgress("Cloning Your Voice on GPU...");
+              const controller = new AbortController();
+              const timer = setTimeout(() => controller.abort(), 180000);
+              try {
+                const directRes = await fetch(`${cleanGpuUrl}/v1/clone/speak`, {
+                  method: "POST",
+                  headers: directHeaders,
+                  body: JSON.stringify(clonePayload),
+                  signal: controller.signal,
+                });
+                if (!directRes.ok) {
+                  const detail = await directRes.text();
+                  throw new Error(
+                    `GPU engine returned HTTP ${directRes.status}: ${detail.slice(0, 300)}`
+                  );
+                }
+                const directJson = await directRes.json();
+                synthData = {
+                  audioBase64: directJson.audio_b64,
+                  mimeType: "audio/wav",
+                  sampleRate: Number(directJson.sample_rate || 24000),
+                  durationSec: Number(directJson.duration_sec || 0),
+                  engineUsed: String(directJson.engine || engineChoice),
+                  referenceClipLanguage: chosenClip.language || preferredClipLang,
+                };
+              } finally {
+                clearTimeout(timer);
+              }
+            }
           } catch (directErr) {
             if (directErr?.name === "AbortError") {
               throw new Error(
-                "GPU synthesis timed out after 3 minutes. Try a shorter script or check your Colab tab."
+                "GPU synthesis timed out. Re-run Colab Cell 4 to enable the new async job queue for long scripts."
               );
             }
             if (directErr instanceof TypeError) {
@@ -769,14 +873,13 @@ export default function App() {
             } else {
               throw directErr;
             }
-          } finally {
-            clearTimeout(timer);
           }
         } else {
           shouldFallbackToProxy = true;
         }
 
         if (shouldFallbackToProxy) {
+          setSynthProgress("Cloning Your Voice on GPU...");
           const idToken = await activeUser.getIdToken();
           const headers = {
             "Content-Type": "application/json",
@@ -807,7 +910,8 @@ export default function App() {
         }
 
         if (generatedAudioUrl) URL.revokeObjectURL(generatedAudioUrl);
-        const audioUrl = base64WavToObjectUrl(synthData.audioBase64, synthData.mimeType);
+        const audioUrl =
+          audioObjectUrl || base64WavToObjectUrl(synthData.audioBase64, synthData.mimeType);
         setGeneratedAudioUrl(audioUrl);
         setGeneratedMeta({
           sampleRate: synthData.sampleRate,
@@ -859,6 +963,7 @@ export default function App() {
       setBanner({ type: "error", text: err?.message || "Generation failed." });
     } finally {
       setIsSynthesizing(false);
+      setSynthProgress("");
     }
   }
 
@@ -1373,7 +1478,7 @@ lora:
                   >
                     <Wand2 className="h-4 w-4" />
                     {isSynthesizing
-                      ? "Cloning Your Voice on GPU..."
+                      ? synthProgress || "Cloning Your Voice on GPU..."
                       : selectedProfile && selectedProfileClips.length > 0 && (gpuUrlInput || selectedProfile.remoteGpuUrl)
                         ? "Generate in My Cloned Voice"
                         : "Connect GPU to Generate Cloned Voice"}
