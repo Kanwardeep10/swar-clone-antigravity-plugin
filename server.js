@@ -86,7 +86,16 @@ async function validatePublicHttpsUrl(rawUrl) {
       throw new Error("Private IP addresses are not permitted.");
     }
   } else {
-    const resolved = await dns.lookup(host, { all: true });
+    let resolved;
+    try {
+      resolved = await dns.lookup(host, { all: true });
+    } catch {
+      const err = new Error(
+        `Could not resolve GPU server host (${host}). Check that your Colab GPU cell is still running (Wait for the green LIVE badge) and re-click its Connect button.`
+      );
+      err.statusCode = 502;
+      throw err;
+    }
     if (!resolved.length || resolved.some((r) => isPrivateOrReservedIp(r.address))) {
       throw new Error("GPU server hostname resolves to a restricted IP range.");
     }

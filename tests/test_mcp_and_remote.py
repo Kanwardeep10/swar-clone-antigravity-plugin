@@ -248,6 +248,21 @@ def test_synthesizer_and_remote_gpu_roundtrip(tmp_path: Path) -> None:
         with urllib.request.urlopen(auth_req, timeout=5) as resp:
             mcp_data = json.loads(resp.read().decode("utf-8"))
         assert any(t["name"] == "speak" for t in mcp_data["result"]["tools"])
+
+        # Verify CORS preflight allows direct browser calls from Swar Clone Studio
+        studio_origin = "https://swar-clone-studio-690968536957.asia-south1.run.app"
+        cors_req = urllib.request.Request(
+            f"{base_url}/v1/clone/speak",
+            headers={
+                "Origin": studio_origin,
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "Authorization, Content-Type",
+            },
+            method="OPTIONS",
+        )
+        with urllib.request.urlopen(cors_req, timeout=5) as cors_resp:
+            assert cors_resp.status == 200
+            assert cors_resp.headers.get("access-control-allow-origin") == studio_origin
     finally:
         server.should_exit = True
         thread.join(timeout=5)

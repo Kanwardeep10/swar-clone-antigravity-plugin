@@ -216,7 +216,7 @@ export default function App() {
     }
     if (typeof window !== "undefined" && window.location.hash.includes("gpuUrl=")) {
       const params = new URLSearchParams(window.location.hash.slice(1));
-      const hashUrl = (params.get("gpuUrl") || "").trim();
+      const hashUrl = (params.get("gpuUrl") || "").trim().replace(/\/+$/, "");
       const hashToken = (params.get("gpuToken") || "").trim();
       if (hashUrl.startsWith("https://")) {
         setGpuUrlInput(hashUrl);
@@ -224,8 +224,26 @@ export default function App() {
         window.history.replaceState(null, "", window.location.pathname + window.location.search);
         setBanner({
           type: "success",
-          text: "Colab GPU voice engine linked! Select your enrolled voice profile and click 'Generate in My Voice' to hear your real cloned voice.",
+          text: "Colab GPU voice engine linked! Verifying live connection...",
         });
+        const healthHeaders = { Accept: "application/json" };
+        if (hashToken) healthHeaders.Authorization = `Bearer ${hashToken}`;
+        fetch(`${hashUrl}/health`, { method: "GET", headers: healthHeaders })
+          .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
+          .then((info) => {
+            setGpuHealthResult({ connected: true, gpuUrl: hashUrl, info });
+            const gpuLabel = info?.hardware?.gpu_name ? ` (${info.hardware.gpu_name})` : "";
+            setBanner({
+              type: "success",
+              text: `Colab GPU voice engine is live${gpuLabel}! Click 'Generate in My Cloned Voice' to hear your real voice.`,
+            });
+          })
+          .catch(() => {
+            setBanner({
+              type: "success",
+              text: "Colab GPU voice engine linked! Select your enrolled voice profile and click 'Generate in My Cloned Voice'.",
+            });
+          });
       }
     }
   }, []);
@@ -683,32 +701,111 @@ export default function App() {
       let usedEngine = "normalized_preview";
 
       if (selectedProfile && hasEnrolledClip && activeGpuUrl) {
-        const idToken = await activeUser.getIdToken();
-        const headers = {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${idToken}`,
-        };
-        if (gpuTokenInput.trim()) {
-          headers["X-GPU-Token"] = gpuTokenInput.trim();
+        const cleanGpuUrl = activeGpuUrl.replace(/\/+$/, "");
+        const preferredClipLang = norm.targetLanguage === "en" ? "en" : "hi";
+        const hiClip = selectedProfileClips.find((c) => c.language === "hi") || null;
+        const enClip = selectedProfileClips.find((c) => c.language === "en") || null;
+        const chosenClip = preferredClipLang === "en" ? enClip || hiClip : hiClip || enClip;
+
+        let synthData = null;
+        let shouldFallbackToProxy = false;
+
+        if (chosenClip?.audioBase64 && cleanGpuUrl.startsWith("https://")) {
+          const directHeaders = {
+            "Content-Type": "application/json",
+            Accept: "application/json",
+          };
+          if (gpuTokenInput.trim()) {
+            directHeaders.Authorization = `Bearer ${gpuTokenInput.trim()}`;
+          }
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), 180000);
+          try {
+            const directRes = await fetch(`${cleanGpuUrl}/v1/clone/speak`, {
+              method: "POST",
+              headers: directHeaders,
+              body: JSON.stringify({
+                text: norm.normalizedText,
+                language: norm.targetLanguage,
+                voice_id: selectedProfile.voiceSlug || selectedProfile.id,
+                engine:
+                  engineChoice === "auto"
+                    ? selectedProfile.preferredEngine || "auto"
+                    : engineChoice,
+                ref_audio_b64: chosenClip.audioBase64,
+                ref_text: chosenClip.transcript || "",
+                ref_language: chosenClip.language || preferredClipLang,
+                exaggeration: Math.max(0, Math.min(1, exaggeration)),
+                cfg_weight: Math.max(0, Math.min(1, cfgWeight)),
+                style_prompt: stylePrompt.trim() || selectedProfile.styleNotes || "",
+                normalize: false,
+                return_json: true,
+              }),
+              signal: controller.signal,
+            });
+            if (!directRes.ok) {
+              const detail = await directRes.text();
+              throw new Error(
+                `GPU engine returned HTTP ${directRes.status}: ${detail.slice(0, 300)}`
+              );
+            }
+            const directJson = await directRes.json();
+            synthData = {
+              audioBase64: directJson.audio_b64,
+              mimeType: "audio/wav",
+              sampleRate: Number(directJson.sample_rate || 24000),
+              durationSec: Number(directJson.duration_sec || 0),
+              engineUsed: String(directJson.engine || engineChoice),
+              referenceClipLanguage: chosenClip.language || preferredClipLang,
+            };
+          } catch (directErr) {
+            if (directErr?.name === "AbortError") {
+              throw new Error(
+                "GPU synthesis timed out after 3 minutes. Try a shorter script or check your Colab tab."
+              );
+            }
+            if (directErr instanceof TypeError) {
+              shouldFallbackToProxy = true;
+            } else {
+              throw directErr;
+            }
+          } finally {
+            clearTimeout(timer);
+          }
+        } else {
+          shouldFallbackToProxy = true;
         }
-        const synthRes = await fetch("/api/synthesize", {
-          method: "POST",
-          headers,
-          body: JSON.stringify({
-            profileId: selectedProfile.id,
-            text: scriptText,
-            language,
-            engine: engineChoice,
-            exaggeration,
-            cfgWeight,
-            stylePrompt,
-            gpuUrl: activeGpuUrl,
-          }),
-        });
-        const synthData = await synthRes.json();
-        if (!synthRes.ok) {
-          throw new Error(synthData.error || "Voice synthesis failed.");
+
+        if (shouldFallbackToProxy) {
+          const idToken = await activeUser.getIdToken();
+          const headers = {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${idToken}`,
+          };
+          if (gpuTokenInput.trim()) {
+            headers["X-GPU-Token"] = gpuTokenInput.trim();
+          }
+          const synthRes = await fetch("/api/synthesize", {
+            method: "POST",
+            headers,
+            body: JSON.stringify({
+              profileId: selectedProfile.id,
+              text: scriptText,
+              language,
+              engine: engineChoice,
+              exaggeration,
+              cfgWeight,
+              stylePrompt,
+              gpuUrl: cleanGpuUrl,
+            }),
+          });
+          const proxyData = await synthRes.json();
+          if (!synthRes.ok) {
+            throw new Error(proxyData.error || "Voice synthesis failed.");
+          }
+          synthData = proxyData;
         }
+
         if (generatedAudioUrl) URL.revokeObjectURL(generatedAudioUrl);
         const audioUrl = base64WavToObjectUrl(synthData.audioBase64, synthData.mimeType);
         setGeneratedAudioUrl(audioUrl);
@@ -769,7 +866,7 @@ export default function App() {
     const activeUser = await requireSignedInUser();
     if (!activeUser) return;
 
-    const cleanUrl = gpuUrlInput.trim();
+    const cleanUrl = gpuUrlInput.trim().replace(/\/+$/, "");
     if (!cleanUrl.startsWith("https://")) {
       setBanner({ type: "error", text: "Enter a valid https:// GPU server URL (e.g., from Colab Cloudflare Tunnel)." });
       return;
@@ -778,22 +875,54 @@ export default function App() {
     setIsCheckingGpu(true);
     setBanner(null);
     try {
-      const idToken = await activeUser.getIdToken();
-      const headers = {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${idToken}`,
-      };
-      if (gpuTokenInput.trim()) headers["X-GPU-Token"] = gpuTokenInput.trim();
+      let data = null;
+      let fallbackToProxy = false;
 
-      const res = await fetch("/api/gpu/health", {
-        method: "POST",
-        headers,
-        body: JSON.stringify({ gpuUrl: cleanUrl }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || "Could not reach GPU server.");
+      const directHeaders = { Accept: "application/json" };
+      if (gpuTokenInput.trim()) directHeaders.Authorization = `Bearer ${gpuTokenInput.trim()}`;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 12000);
+      try {
+        const directRes = await fetch(`${cleanUrl}/health`, {
+          method: "GET",
+          headers: directHeaders,
+          signal: controller.signal,
+        });
+        if (!directRes.ok) {
+          throw new Error(`GPU server returned HTTP ${directRes.status}`);
+        }
+        const info = await directRes.json();
+        data = { connected: true, gpuUrl: cleanUrl, info };
+      } catch (directErr) {
+        if (directErr instanceof TypeError) {
+          fallbackToProxy = true;
+        } else {
+          throw directErr;
+        }
+      } finally {
+        clearTimeout(timer);
       }
+
+      if (fallbackToProxy) {
+        const idToken = await activeUser.getIdToken();
+        const headers = {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${idToken}`,
+        };
+        if (gpuTokenInput.trim()) headers["X-GPU-Token"] = gpuTokenInput.trim();
+
+        const res = await fetch("/api/gpu/health", {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ gpuUrl: cleanUrl }),
+        });
+        const proxyData = await res.json();
+        if (!res.ok) {
+          throw new Error(proxyData.error || "Could not reach GPU server.");
+        }
+        data = proxyData;
+      }
+
       setGpuHealthResult(data);
 
       if (selectedProfile) {
@@ -1333,7 +1462,11 @@ lora:
                           : "text-amber-400"
                       }
                     >
-                      {gpuUrlInput || selectedProfile?.remoteGpuUrl ? "Configured" : "Connect GPU"}
+                      {gpuHealthResult?.connected
+                        ? "Live (Verified)"
+                        : gpuUrlInput || selectedProfile?.remoteGpuUrl
+                          ? "Configured"
+                          : "Connect GPU"}
                     </span>
                   </li>
                 </ul>

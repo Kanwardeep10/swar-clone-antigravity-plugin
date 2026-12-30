@@ -40,6 +40,7 @@ def create_app(
     """Create and configure the FastAPI application."""
     try:
         from fastapi import Body, Depends, FastAPI, Header, HTTPException, Response
+        from fastapi.middleware.cors import CORSMiddleware
         from fastapi.responses import JSONResponse
     except ImportError as exc:
         raise RuntimeError(
@@ -56,6 +57,28 @@ def create_app(
         title="Swar Clone Remote GPU Server",
         version=__version__,
         description="Hindi & English Voice Cloning REST + OpenAI TTS + Streamable HTTP MCP server.",
+    )
+
+    cors_origins = [
+        "https://swar-clone-studio-690968536957.asia-south1.run.app",
+        "https://swar-clone-studio-xbgskr26wq-el.a.run.app",
+        "http://localhost:5173",
+        "http://localhost:8080",
+        "http://127.0.0.1:5173",
+        "http://127.0.0.1:8080",
+    ]
+    extra_origins = os.environ.get("SWAR_CORS_ORIGINS", "").strip()
+    if extra_origins:
+        cors_origins.extend([o.strip() for o in extra_origins.split(",") if o.strip()])
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=cors_origins,
+        allow_origin_regex=r"^https://(swar-clone-studio-[a-z0-9-]+\.a\.run\.app|swar-clone-studio-[a-z0-9-]+\.[a-z0-9-]+\.run\.app|[a-z0-9-]+\.cloud\.run)$",
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type", "Accept"],
+        expose_headers=["X-Sample-Rate", "X-Duration-Sec", "X-Engine"],
     )
 
     cfg = SwarConfig.load(base_dir)
