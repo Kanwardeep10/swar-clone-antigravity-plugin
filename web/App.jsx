@@ -195,7 +195,13 @@ export default function App() {
   const recordTimerRef = useRef(null);
   const recordedChunksRef = useRef([]);
 
-  // Remote GPU connection state (Bearer token kept strictly in memory!)
+  // Direct Zero-Tunnel Colab GPU Relay state (kept strictly in tab session memory, never in DB)
+  const [relayWorkerId, setRelayWorkerId] = useState("");
+  const [relayWorkerSecret, setRelayWorkerSecret] = useState("");
+  const [relayStatus, setRelayStatus] = useState(null);
+  const [isCheckingRelay, setIsCheckingRelay] = useState(false);
+
+  // External HTTPS GPU server state (RunPod / local machine; Bearer token kept strictly in memory!)
   const [gpuUrlInput, setGpuUrlInput] = useState("");
   const [gpuTokenInput, setGpuTokenInput] = useState("");
   const [gpuHealthResult, setGpuHealthResult] = useState(null);
@@ -209,14 +215,42 @@ export default function App() {
     return `${window.location.origin}/mcp`;
   }, []);
 
-  // Redirect 127.0.0.1 -> localhost and support 1-click #gpuUrl=...&gpuToken=... connect link
+  // Redirect 127.0.0.1 -> localhost and support 1-click #workerId=...&workerSecret=... or #gpuUrl=... connect links
   useEffect(() => {
     ensureLocalhostRedirect();
     if (isEmbeddedPreview()) {
       setShowOpenBrowserLink(true);
     }
-    if (typeof window !== "undefined" && window.location.hash.includes("gpuUrl=")) {
-      const params = new URLSearchParams(window.location.hash.slice(1));
+    if (typeof window === "undefined") return;
+
+    const hash = window.location.hash || "";
+    if (hash.includes("workerId=") && hash.includes("workerSecret=")) {
+      const params = new URLSearchParams(hash.slice(1));
+      const wid = (params.get("workerId") || "").trim();
+      const wsec = (params.get("workerSecret") || "").trim();
+      if (wid.length >= 8 && wsec.length >= 16) {
+        setRelayWorkerId(wid);
+        setRelayWorkerSecret(wsec);
+        try {
+          window.sessionStorage.setItem(
+            "swar_relay_worker",
+            JSON.stringify({ workerId: wid, workerSecret: wsec })
+          );
+        } catch {
+          // Ignore storage restrictions
+        }
+        window.history.replaceState(null, "", window.location.pathname + window.location.search);
+        setActiveTab("speak");
+        setBanner({
+          type: "info",
+          text: "Colab GPU worker linked! Checking live connection...",
+        });
+        return;
+      }
+    }
+
+    if (hash.includes("gpuUrl=")) {
+      const params = new URLSearchParams(hash.slice(1));
       const hashUrl = (params.get("gpuUrl") || "").trim().replace(/\/+$/, "");
       const hashToken = (params.get("gpuToken") || "").trim();
       if (hashUrl.startsWith("https://")) {
@@ -225,7 +259,7 @@ export default function App() {
         window.history.replaceState(null, "", window.location.pathname + window.location.search);
         setBanner({
           type: "success",
-          text: "Colab GPU voice engine linked! Verifying live connection...",
+          text: "External GPU voice engine linked! Verifying live connection...",
         });
         const healthHeaders = { Accept: "application/json" };
         if (hashToken) healthHeaders.Authorization = `Bearer ${hashToken}`;
@@ -236,16 +270,31 @@ export default function App() {
             const gpuLabel = info?.hardware?.gpu_name ? ` (${info.hardware.gpu_name})` : "";
             setBanner({
               type: "success",
-              text: `Colab GPU voice engine is live${gpuLabel}! Click 'Generate in My Cloned Voice' to hear your real voice.`,
+              text: `GPU voice engine is live${gpuLabel}! Click 'Generate in My Cloned Voice' to hear your real voice.`,
             });
           })
           .catch(() => {
             setBanner({
               type: "success",
-              text: "Colab GPU voice engine linked! Select your enrolled voice profile and click 'Generate in My Cloned Voice'.",
+              text: "GPU voice engine linked! Select your enrolled voice profile and click 'Generate in My Cloned Voice'.",
             });
           });
+        return;
       }
+    }
+
+    // Restore tab-scoped Colab worker session across page reloads
+    try {
+      const saved = window.sessionStorage.getItem("swar_relay_worker");
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (parsed?.workerId && parsed?.workerSecret) {
+          setRelayWorkerId(String(parsed.workerId));
+          setRelayWorkerSecret(String(parsed.workerSecret));
+        }
+      }
+    } catch {
+      // Ignore malformed storage
     }
   }, []);
 
@@ -355,6 +404,68 @@ export default function App() {
       unsubAuth();
     };
   }, []);
+
+  async function refreshRelayStatus(wid, wsec, activeUser, showBanner = true) {
+    if (!wid || !wsec || !activeUser) return null;
+    setIsCheckingRelay(true);
+    try {
+      const idToken = await activeUser.getIdToken();
+      const res = await fetch("/api/relay/status", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({ workerId: wid, workerSecret: wsec }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || "Could not check GPU worker status.");
+      }
+      setRelayStatus(data);
+      if (showBanner) {
+        if (data.connected) {
+          setBanner({
+            type: "success",
+            text: `Colab GPU connected (${data.gpuName || "GPU"} · ${data.engine || "voxcpm2"})! Click 'Generate in My Cloned Voice' to hear your real voice.`,
+          });
+        } else {
+          setBanner({
+            type: "info",
+            text: "Colab GPU worker is not active yet. Check that Cell 3 is running in Colab, then click Refresh Status.",
+          });
+        }
+      }
+      return data;
+    } catch (err) {
+      setRelayStatus({ connected: false, reason: err?.message || "Connection check failed." });
+      if (showBanner) {
+        setBanner({ type: "error", text: err?.message || "Could not verify Colab GPU worker." });
+      }
+      return null;
+    } finally {
+      setIsCheckingRelay(false);
+    }
+  }
+
+  function handleDisconnectRelay() {
+    setRelayWorkerId("");
+    setRelayWorkerSecret("");
+    setRelayStatus(null);
+    try {
+      window.sessionStorage.removeItem("swar_relay_worker");
+    } catch {
+      // Ignore
+    }
+    setBanner({ type: "info", text: "Disconnected Colab GPU worker session." });
+  }
+
+  useEffect(() => {
+    if (!user || !relayWorkerId || !relayWorkerSecret) return;
+    refreshRelayStatus(relayWorkerId, relayWorkerSecret, user, true);
+  }, [user, relayWorkerId, relayWorkerSecret]);
+
+  const hasRelayWorker = Boolean(relayWorkerId && relayWorkerSecret);
 
   const selectedProfile = useMemo(
     () => profiles.find((p) => p.id === selectedProfileId) || null,
@@ -701,7 +812,115 @@ export default function App() {
       let status = "previewed";
       let usedEngine = "normalized_preview";
 
-      if (selectedProfile && hasEnrolledClip && activeGpuUrl) {
+      if (selectedProfile && hasEnrolledClip && hasRelayWorker) {
+        // Priority 1: Zero-Tunnel Direct GPU Relay (same-origin HTTPS, zero CORS or tunnel stalls!)
+        setSynthProgress("Sending script to Colab GPU...");
+        const idToken = await activeUser.getIdToken();
+        const relayAuthHeaders = {
+          Authorization: `Bearer ${idToken}`,
+        };
+
+        const submitRes = await fetch("/api/relay/jobs", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            ...relayAuthHeaders,
+          },
+          body: JSON.stringify({
+            workerId: relayWorkerId,
+            workerSecret: relayWorkerSecret,
+            profileId: selectedProfile.id,
+            text: scriptText,
+            language,
+            engine: engineChoice,
+            exaggeration,
+            cfgWeight,
+            stylePrompt,
+          }),
+        });
+        const submitData = await submitRes.json();
+        if (!submitRes.ok) {
+          if (submitRes.status === 404 || submitRes.status === 503) {
+            setRelayStatus({ connected: false, reason: submitData.error });
+          }
+          throw new Error(submitData.error || "Failed to send job to Colab GPU.");
+        }
+
+        const relayJobId = submitData.jobId;
+        setSynthProgress(
+          `Synthesizing on GPU (chunk 1/${submitData.totalChunks || 1})...`
+        );
+
+        const pollDeadline = Date.now() + 240000;
+        let finalJob = null;
+        let consecutivePollErrors = 0;
+
+        while (Date.now() < pollDeadline) {
+          await new Promise((r) => setTimeout(r, 1500));
+          try {
+            const pollRes = await fetch(`/api/relay/jobs/${relayJobId}`, {
+              method: "GET",
+              headers: { Accept: "application/json", ...relayAuthHeaders },
+            });
+            const jobInfo = await pollRes.json();
+            if (!pollRes.ok) {
+              throw new Error(jobInfo.error || `Job check returned HTTP ${pollRes.status}`);
+            }
+            consecutivePollErrors = 0;
+
+            if (jobInfo.status === "completed") {
+              finalJob = jobInfo;
+              break;
+            }
+            if (jobInfo.status === "failed") {
+              throw new Error(jobInfo.error || "Voice synthesis failed on Colab GPU.");
+            }
+            const secs = Math.round(Number(jobInfo.elapsedSec || 0));
+            setSynthProgress(`${jobInfo.stage || "Cloning on GPU"} (${secs}s)...`);
+          } catch (pollErr) {
+            if (pollErr instanceof TypeError && consecutivePollErrors < 4) {
+              consecutivePollErrors += 1;
+              continue;
+            }
+            throw pollErr;
+          }
+        }
+
+        if (!finalJob) {
+          throw new Error(
+            "GPU synthesis timed out after 4 minutes. Try a shorter script or check your Colab tab."
+          );
+        }
+
+        setSynthProgress("Loading cloned audio...");
+        const audioRes = await fetch(`/api/relay/jobs/${relayJobId}/audio`, {
+          method: "GET",
+          headers: {
+            Accept: "audio/wav, audio/mpeg, */*",
+            ...relayAuthHeaders,
+          },
+        });
+        if (!audioRes.ok) {
+          throw new Error(`Failed to load cloned audio (HTTP ${audioRes.status}).`);
+        }
+        const audioBlob = await audioRes.blob();
+        const audioUrl = URL.createObjectURL(audioBlob);
+
+        if (generatedAudioUrl) URL.revokeObjectURL(generatedAudioUrl);
+        setGeneratedAudioUrl(audioUrl);
+        setGeneratedMeta({
+          sampleRate: Number(finalJob.sampleRate || 48000),
+          durationSec: Number(finalJob.durationSec || 0),
+          engineUsed: String(finalJob.engineUsed || engineChoice),
+          referenceClipLanguage: finalJob.referenceClipLanguage || "en",
+        });
+        status = "synthesized";
+        usedEngine = String(finalJob.engineUsed || engineChoice);
+        setBanner({
+          type: "success",
+          text: `Generated ${finalJob.durationSec}s of cloned audio using ${usedEngine} (${finalJob.referenceClipLanguage === "hi" ? "Hindi" : "English"} reference clip).`,
+        });
+      } else if (selectedProfile && hasEnrolledClip && activeGpuUrl) {
         const cleanGpuUrl = activeGpuUrl.replace(/\/+$/, "");
         const preferredClipLang = norm.targetLanguage === "en" ? "en" : "hi";
         const hiClip = selectedProfileClips.find((c) => c.language === "hi") || null;
@@ -743,12 +962,20 @@ export default function App() {
           let useLegacySyncSpeak = false;
           setSynthProgress("Submitting job to GPU...");
           try {
-            // 1. Submit async job (responds in ~50ms — immune to 30s tunnel idle timeouts!)
-            const submitRes = await fetch(`${cleanGpuUrl}/v1/clone/jobs`, {
-              method: "POST",
-              headers: directHeaders,
-              body: JSON.stringify(clonePayload),
-            });
+            // 1. Submit async job (with 25s guard so stalled external tunnels never hang forever)
+            const submitCtrl = new AbortController();
+            const submitTimer = setTimeout(() => submitCtrl.abort(), 25000);
+            let submitRes;
+            try {
+              submitRes = await fetch(`${cleanGpuUrl}/v1/clone/jobs`, {
+                method: "POST",
+                headers: directHeaders,
+                body: JSON.stringify(clonePayload),
+                signal: submitCtrl.signal,
+              });
+            } finally {
+              clearTimeout(submitTimer);
+            }
 
             if (submitRes.status === 404) {
               useLegacySyncSpeak = true;
@@ -1438,7 +1665,7 @@ lora:
                 </div>
 
                 {/* GPU Connection Required Notice when no GPU is linked yet */}
-                {!(gpuUrlInput || selectedProfile?.remoteGpuUrl) && (
+                {!(hasRelayWorker || gpuUrlInput || selectedProfile?.remoteGpuUrl) && (
                   <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/30 bg-amber-500/10 p-3.5 text-xs text-amber-100">
                     <div>
                       <div className="font-semibold text-amber-300">
@@ -1463,7 +1690,7 @@ lora:
                         onClick={() => setActiveTab("connect")}
                         className="rounded-lg border border-amber-400/40 px-3 py-1.5 font-medium text-amber-200 hover:bg-amber-400/10"
                       >
-                        Paste GPU URL
+                        Connect GPU
                       </button>
                     </div>
                   </div>
@@ -1479,7 +1706,9 @@ lora:
                     <Wand2 className="h-4 w-4" />
                     {isSynthesizing
                       ? synthProgress || "Cloning Your Voice on GPU..."
-                      : selectedProfile && selectedProfileClips.length > 0 && (gpuUrlInput || selectedProfile.remoteGpuUrl)
+                      : selectedProfile &&
+                          selectedProfileClips.length > 0 &&
+                          (hasRelayWorker || gpuUrlInput || selectedProfile.remoteGpuUrl)
                         ? "Generate in My Cloned Voice"
                         : "Connect GPU to Generate Cloned Voice"}
                   </button>
@@ -1562,16 +1791,26 @@ lora:
                     <span className="text-zinc-400">GPU Inference Server</span>
                     <span
                       className={
-                        gpuUrlInput || selectedProfile?.remoteGpuUrl
+                        relayStatus?.connected
                           ? "font-semibold text-emerald-400"
-                          : "text-amber-400"
+                          : hasRelayWorker && relayStatus?.connected === false
+                            ? "font-semibold text-amber-400"
+                            : hasRelayWorker || gpuUrlInput || selectedProfile?.remoteGpuUrl
+                              ? "font-semibold text-emerald-400"
+                              : "text-amber-400"
                       }
                     >
-                      {gpuHealthResult?.connected
-                        ? "Live (Verified)"
-                        : gpuUrlInput || selectedProfile?.remoteGpuUrl
-                          ? "Configured"
-                          : "Connect GPU"}
+                      {relayStatus?.connected
+                        ? `Live (${relayStatus.gpuName || "GPU"})`
+                        : hasRelayWorker && relayStatus?.connected === false
+                          ? "Paused (Check Colab)"
+                          : hasRelayWorker
+                            ? "Colab Linked"
+                            : gpuHealthResult?.connected
+                              ? "Live (Verified)"
+                              : gpuUrlInput || selectedProfile?.remoteGpuUrl
+                                ? "Configured"
+                                : "Connect GPU"}
                     </span>
                   </li>
                 </ul>
@@ -2030,12 +2269,12 @@ lora:
             <section className="rounded-2xl border border-zinc-800 bg-zinc-900/60 p-5">
               <h2 className="mb-2 flex items-center gap-2 text-base font-semibold text-white">
                 <Radio className="h-4 w-4 text-emerald-400" />
-                Connect Free Colab / RunPod GPU Server
+                Connect Free Colab GPU (Zero Tunnels)
               </h2>
               <p className="mb-3 text-xs leading-relaxed text-zinc-400">
                 Launch the free Google Colab T4 GPU notebook below (select{" "}
                 <strong className="text-zinc-200">Runtime → Change runtime type → T4 GPU</strong>, then{" "}
-                <strong className="text-zinc-200">Run all</strong>). Cell 5 prints a 1-click button that connects automatically, or paste the URL &amp; token manually below.
+                <strong className="text-zinc-200">Run all</strong>). Cell 3 connects directly to Studio over HTTPS and displays a 1-click button — no tunnels or URL pasting needed.
               </p>
               <a
                 href={colabNotebookUrl}
@@ -2047,51 +2286,106 @@ lora:
                 <ExternalLink className="h-3.5 w-3.5" />
               </a>
 
-              <div className="space-y-3">
-                <div>
-                  <label className="mb-1 block text-xs font-medium text-zinc-400">
-                    GPU Server HTTPS URL
-                  </label>
-                  <input
-                    type="url"
-                    value={gpuUrlInput}
-                    onChange={(e) => setGpuUrlInput(e.target.value)}
-                    placeholder="https://your-tunnel-name.trycloudflare.com"
-                    className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 font-mono text-xs text-zinc-100 focus:border-indigo-500 focus:outline-none"
-                  />
-                </div>
-                <div>
-                  <label className="mb-1 block text-xs font-medium text-zinc-400">
-                    Session Bearer Token (Kept in Memory Only)
-                  </label>
-                  <input
-                    type="password"
-                    value={gpuTokenInput}
-                    onChange={(e) => setGpuTokenInput(e.target.value)}
-                    placeholder="Paste token printed by Colab notebook"
-                    className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 font-mono text-xs text-zinc-100 focus:border-indigo-500 focus:outline-none"
-                  />
-                </div>
-
-                <button
-                  onClick={handleSaveGpuUrl}
-                  disabled={isCheckingGpu}
-                  className="inline-flex items-center gap-2 rounded-xl bg-indigo-600 px-4 py-2.5 text-xs font-semibold text-white transition hover:bg-indigo-500 disabled:opacity-60"
+              {hasRelayWorker && (
+                <div
+                  className={`mb-5 rounded-xl border p-3.5 text-xs ${
+                    relayStatus?.connected
+                      ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-200"
+                      : "border-amber-500/30 bg-amber-500/10 text-amber-200"
+                  }`}
                 >
-                  <Server className="h-4 w-4" />
-                  {isCheckingGpu ? "Testing GPU Connection..." : "Verify & Connect GPU"}
-                </button>
-              </div>
-
-              {gpuHealthResult && (
-                <div className="mt-4 rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-3.5 text-xs text-emerald-200">
-                  <div className="font-semibold">GPU Engine Connected</div>
-                  <div className="mt-1 font-mono text-[11px] opacity-90">
-                    GPU: {gpuHealthResult.info?.hardware?.gpu_name || "Active"} (
-                    {gpuHealthResult.info?.hardware?.vram_gb || 0} GB VRAM)
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="font-semibold">
+                      {relayStatus?.connected
+                        ? "Colab GPU Worker Connected (Direct HTTPS)"
+                        : "Colab GPU Worker Paused or Offline"}
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={isCheckingRelay}
+                        onClick={async () => {
+                          const activeUser = await requireSignedInUser();
+                          if (activeUser) {
+                            refreshRelayStatus(relayWorkerId, relayWorkerSecret, activeUser, true);
+                          }
+                        }}
+                        className="rounded-lg border border-current/30 px-2.5 py-1 text-[11px] font-medium hover:bg-white/10 disabled:opacity-50"
+                      >
+                        {isCheckingRelay ? "Checking..." : "Refresh Status"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleDisconnectRelay}
+                        className="rounded-lg border border-current/30 px-2.5 py-1 text-[11px] font-medium hover:bg-white/10"
+                      >
+                        Disconnect
+                      </button>
+                    </div>
                   </div>
+                  {relayStatus?.connected ? (
+                    <div className="mt-1.5 font-mono text-[11px] opacity-90">
+                      GPU: {relayStatus.gpuName || "Active"} · Engine: {relayStatus.engine || "voxcpm2"}
+                      {relayStatus.vram ? ` · VRAM: ${relayStatus.vram}` : ""}
+                    </div>
+                  ) : (
+                    <p className="mt-1.5 text-[11px] opacity-90">
+                      Make sure Cell 3 is running in Colab, or click the purple Connect button in Cell 3 again.
+                    </p>
+                  )}
                 </div>
               )}
+
+              <div className="mt-4 border-t border-zinc-800 pt-4">
+                <div className="mb-3 text-xs font-medium text-zinc-300">
+                  Optional: Connect External HTTPS GPU Server (RunPod / Local PC)
+                </div>
+                <div className="space-y-3">
+                  <div>
+                    <label className="mb-1 block text-xs font-medium text-zinc-400">
+                      GPU Server HTTPS URL
+                    </label>
+                    <input
+                      type="url"
+                      value={gpuUrlInput}
+                      onChange={(e) => setGpuUrlInput(e.target.value)}
+                      placeholder="https://your-gpu-server.example.com"
+                      className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 font-mono text-xs text-zinc-100 focus:border-indigo-500 focus:outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-xs font-medium text-zinc-400">
+                      Session Bearer Token (Kept in Memory Only)
+                    </label>
+                    <input
+                      type="password"
+                      value={gpuTokenInput}
+                      onChange={(e) => setGpuTokenInput(e.target.value)}
+                      placeholder="Optional bearer token for your external GPU server"
+                      className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 font-mono text-xs text-zinc-100 focus:border-indigo-500 focus:outline-none"
+                    />
+                  </div>
+
+                  <button
+                    onClick={handleSaveGpuUrl}
+                    disabled={isCheckingGpu}
+                    className="inline-flex items-center gap-2 rounded-xl bg-indigo-600 px-4 py-2.5 text-xs font-semibold text-white transition hover:bg-indigo-500 disabled:opacity-60"
+                  >
+                    <Server className="h-4 w-4" />
+                    {isCheckingGpu ? "Testing GPU Connection..." : "Verify & Connect External GPU"}
+                  </button>
+                </div>
+
+                {gpuHealthResult && (
+                  <div className="mt-4 rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-3.5 text-xs text-emerald-200">
+                    <div className="font-semibold">External GPU Engine Connected</div>
+                    <div className="mt-1 font-mono text-[11px] opacity-90">
+                      GPU: {gpuHealthResult.info?.hardware?.gpu_name || "Active"} (
+                      {gpuHealthResult.info?.hardware?.vram_gb || 0} GB VRAM)
+                    </div>
+                  </div>
+                )}
+              </div>
             </section>
 
             {/* Connect to Antigravity */}

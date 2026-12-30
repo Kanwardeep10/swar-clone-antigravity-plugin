@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import dns from "node:dns/promises";
 import fs from "node:fs";
 import net from "node:net";
@@ -29,7 +30,81 @@ const adminAuth = getAuth(adminApp);
 const adminDb = getFirestore(adminApp, firebaseConfig.firestoreDatabaseId);
 
 const app = express();
-app.use(express.json({ limit: "2mb" }));
+app.use(express.json({ limit: "4mb" }));
+
+// =========================================================================
+// Zero-Tunnel Direct GPU Relay (Colab connects outbound over HTTPS -> zero
+// Cloudflare / localhost.run tunnel issues or 30s proxy stalls!)
+// =========================================================================
+const relayWorkers = new Map(); // workerId -> { secretHash, gpuName, engine, lastSeenMs, queue: string[], waiters: Function[] }
+const relayJobs = new Map(); // jobId -> { jobId, ownerId, workerId, status, stage, currentChunk, totalChunks, createdAtMs, finishedAtMs, payload, audioBuffer, mimeType, sampleRate, durationSec, engineUsed, referenceClipLanguage, error }
+
+function hashSecret(secret) {
+  return crypto.createHash("sha256").update(String(secret || "")).digest();
+}
+
+function secretsMatch(expectedHash, providedSecret) {
+  if (!expectedHash || !providedSecret) return false;
+  const candidate = hashSecret(providedSecret);
+  if (candidate.length !== expectedHash.length) return false;
+  return crypto.timingSafeEqual(expectedHash, candidate);
+}
+
+function pruneRelayState() {
+  const now = Date.now();
+  for (const [wid, w] of relayWorkers.entries()) {
+    if (now - w.lastSeenMs > 20 * 60 * 1000) {
+      relayWorkers.delete(wid);
+    }
+  }
+  for (const [jid, j] of relayJobs.entries()) {
+    if (now - j.createdAtMs > 15 * 60 * 1000) {
+      relayJobs.delete(jid);
+    }
+  }
+  if (relayJobs.size > 25) {
+    const oldest = [...relayJobs.values()]
+      .sort((a, b) => a.createdAtMs - b.createdAtMs)
+      .slice(0, relayJobs.size - 25);
+    for (const j of oldest) {
+      relayJobs.delete(j.jobId);
+    }
+  }
+}
+
+function wakeWorkerWaiters(worker) {
+  while (worker.waiters.length > 0) {
+    const fn = worker.waiters.shift();
+    try {
+      fn();
+    } catch {
+      // Ignore already-settled waiter
+    }
+  }
+}
+
+function requireRelayWorkerAuth(req) {
+  const workerId = String(req.headers["x-worker-id"] || req.body?.workerId || "").trim();
+  const workerSecret = String(req.headers["x-worker-secret"] || req.body?.workerSecret || "").trim();
+  if (!workerId || workerId.length < 8 || workerId.length > 80 || !workerSecret || workerSecret.length < 16) {
+    const err = new Error("Valid workerId and workerSecret are required.");
+    err.statusCode = 401;
+    throw err;
+  }
+  const worker = relayWorkers.get(workerId);
+  if (!worker) {
+    const err = new Error("GPU worker session not registered or expired.");
+    err.statusCode = 404;
+    throw err;
+  }
+  if (!secretsMatch(worker.secretHash, workerSecret)) {
+    const err = new Error("Invalid GPU worker secret.");
+    err.statusCode = 403;
+    throw err;
+  }
+  worker.lastSeenMs = Date.now();
+  return { workerId, worker };
+}
 
 /**
  * Reject private/loopback/metadata IP ranges to prevent SSRF when proxying
@@ -124,9 +199,10 @@ app.get("/api/health", (_req, res) => {
   res.json({
     status: "ok",
     service: "swar-clone-studio",
-    version: "0.2.0",
+    version: "0.3.0",
+    relay: true,
     languages: ["hi", "en", "hinglish"],
-    engines: ["chatterbox", "maya2", "voxcpm2"],
+    engines: ["voxcpm2", "chatterbox", "maya2"],
   });
 });
 
@@ -144,6 +220,380 @@ app.post("/api/normalize", (req, res) => {
     return res.status(400).json({ error: "Input text must be 4,000 characters or fewer." });
   }
   return res.json(normalizeText(text, language, maxChunkChars));
+});
+
+// ---- Colab Outbound GPU Worker Endpoints ----
+
+app.post("/api/worker/register", (req, res) => {
+  pruneRelayState();
+  const workerId = String(req.headers["x-worker-id"] || req.body?.workerId || "").trim();
+  const workerSecret = String(req.headers["x-worker-secret"] || req.body?.workerSecret || "").trim();
+  if (!workerId || workerId.length < 8 || workerId.length > 80 || !workerSecret || workerSecret.length < 16) {
+    return res.status(400).json({ error: "Valid workerId and workerSecret are required." });
+  }
+  const existing = relayWorkers.get(workerId);
+  if (existing && !secretsMatch(existing.secretHash, workerSecret)) {
+    return res.status(403).json({ error: "Worker ID already registered with a different secret." });
+  }
+  if (!existing && relayWorkers.size >= 50) {
+    return res.status(503).json({ error: "Relay worker capacity reached. Try again shortly." });
+  }
+  const gpuName = String(req.body?.gpuName || "Colab GPU").slice(0, 120);
+  const engine = String(req.body?.engine || "voxcpm2").slice(0, 40);
+  const vram = String(req.body?.vram || "").slice(0, 60);
+
+  if (existing) {
+    existing.gpuName = gpuName;
+    existing.engine = engine;
+    existing.vram = vram;
+    existing.lastSeenMs = Date.now();
+  } else {
+    relayWorkers.set(workerId, {
+      secretHash: hashSecret(workerSecret),
+      gpuName,
+      engine,
+      vram,
+      lastSeenMs: Date.now(),
+      queue: [],
+      waiters: [],
+    });
+  }
+  return res.json({ ok: true, workerId, gpuName, engine });
+});
+
+app.post("/api/worker/poll", async (req, res) => {
+  try {
+    pruneRelayState();
+    const { worker } = requireRelayWorkerAuth(req);
+    const waitMs = Math.max(0, Math.min(12000, Number(req.body?.waitMs ?? 10000)));
+
+    const popNextJob = () => {
+      while (worker.queue.length > 0) {
+        const nextId = worker.queue.shift();
+        const job = relayJobs.get(nextId);
+        if (job && job.status === "queued") {
+          job.status = "running";
+          job.stage = `Synthesizing chunk 1/${job.totalChunks}`;
+          return job;
+        }
+      }
+      return null;
+    };
+
+    let job = popNextJob();
+    if (!job && waitMs > 0) {
+      await new Promise((resolve) => {
+        let settled = false;
+        const done = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          const idx = worker.waiters.indexOf(done);
+          if (idx !== -1) worker.waiters.splice(idx, 1);
+          res.off("close", done);
+          resolve();
+        };
+        const timer = setTimeout(done, waitMs);
+        worker.waiters.push(done);
+        res.on("close", done);
+      });
+      if (res.writableEnded || res.destroyed) {
+        return;
+      }
+      worker.lastSeenMs = Date.now();
+      job = popNextJob();
+    }
+
+    if (!job) {
+      return res.json({ job: null });
+    }
+    return res.json({
+      job: {
+        jobId: job.jobId,
+        ...job.payload,
+      },
+    });
+  } catch (err) {
+    return res.status(err.statusCode || 400).json({ error: err.message });
+  }
+});
+
+app.post("/api/worker/jobs/:jobId/progress", (req, res) => {
+  try {
+    const { workerId } = requireRelayWorkerAuth(req);
+    const job = relayJobs.get(req.params.jobId);
+    if (!job || job.workerId !== workerId) {
+      return res.status(404).json({ error: "Job not found." });
+    }
+    if (job.status === "queued" || job.status === "running") {
+      job.status = "running";
+      if (req.body?.stage) job.stage = String(req.body.stage).slice(0, 140);
+      if (req.body?.currentChunk !== undefined) job.currentChunk = Number(req.body.currentChunk);
+      if (req.body?.totalChunks !== undefined) job.totalChunks = Number(req.body.totalChunks);
+    }
+    return res.json({ ok: true });
+  } catch (err) {
+    return res.status(err.statusCode || 400).json({ error: err.message });
+  }
+});
+
+app.post(
+  "/api/worker/jobs/:jobId/complete",
+  express.raw({
+    type: ["audio/wav", "audio/mpeg", "application/octet-stream"],
+    limit: "25mb",
+  }),
+  (req, res) => {
+    try {
+      const { workerId } = requireRelayWorkerAuth(req);
+      const job = relayJobs.get(req.params.jobId);
+      if (!job || job.workerId !== workerId) {
+        return res.status(404).json({ error: "Job not found." });
+      }
+      if (!Buffer.isBuffer(req.body) || req.body.length < 44) {
+        return res.status(400).json({ error: "Valid binary WAV audio payload is required." });
+      }
+      job.audioBuffer = req.body;
+      job.mimeType = String(req.headers["x-mime-type"] || req.headers["content-type"] || "audio/wav").split(";")[0];
+      job.sampleRate = Number(req.headers["x-sample-rate"] || 48000);
+      job.durationSec = Number(req.headers["x-duration-sec"] || 0);
+      job.engineUsed = String(req.headers["x-engine"] || job.engineUsed || "voxcpm2");
+      job.status = "completed";
+      job.stage = "Completed";
+      job.finishedAtMs = Date.now();
+      // Free input reference audio from RAM once finished
+      job.payload = null;
+      return res.json({ ok: true, bytes: req.body.length });
+    } catch (err) {
+      return res.status(err.statusCode || 400).json({ error: err.message });
+    }
+  }
+);
+
+app.post("/api/worker/jobs/:jobId/fail", (req, res) => {
+  try {
+    const { workerId } = requireRelayWorkerAuth(req);
+    const job = relayJobs.get(req.params.jobId);
+    if (!job || job.workerId !== workerId) {
+      return res.status(404).json({ error: "Job not found." });
+    }
+    job.status = "failed";
+    job.stage = "Failed";
+    job.error = String(req.body?.error || "GPU synthesis failed.").slice(0, 500);
+    job.finishedAtMs = Date.now();
+    job.payload = null;
+    return res.json({ ok: true });
+  } catch (err) {
+    return res.status(err.statusCode || 400).json({ error: err.message });
+  }
+});
+
+// ---- Browser Studio Relay Client Endpoints (Same-Origin HTTPS!) ----
+
+app.post("/api/relay/status", async (req, res) => {
+  try {
+    await verifyBearerUser(req);
+    pruneRelayState();
+    const workerId = String(req.body?.workerId || "").trim();
+    const workerSecret = String(req.body?.workerSecret || "").trim();
+    const worker = relayWorkers.get(workerId);
+    if (!worker || !secretsMatch(worker.secretHash, workerSecret)) {
+      return res.json({ connected: false, reason: "GPU worker not connected." });
+    }
+    const ageMs = Date.now() - worker.lastSeenMs;
+    const hasRunningJob = [...relayJobs.values()].some(
+      (j) => j.workerId === workerId && (j.status === "running" || j.status === "queued")
+    );
+    const online = ageMs < 90000 || hasRunningJob;
+    return res.json({
+      connected: online,
+      workerId,
+      gpuName: worker.gpuName,
+      engine: worker.engine,
+      vram: worker.vram,
+      lastSeenSecAgo: Math.round(ageMs / 1000),
+      busy: hasRunningJob,
+    });
+  } catch (err) {
+    return res.status(err.statusCode || 400).json({ error: err.message });
+  }
+});
+
+app.post("/api/relay/jobs", async (req, res) => {
+  try {
+    const decoded = await verifyBearerUser(req);
+    const uid = decoded.uid;
+    pruneRelayState();
+
+    const workerId = String(req.body?.workerId || "").trim();
+    const workerSecret = String(req.body?.workerSecret || "").trim();
+    const worker = relayWorkers.get(workerId);
+    if (!worker || !secretsMatch(worker.secretHash, workerSecret)) {
+      return res.status(404).json({
+        error: "Colab GPU worker session expired or not found. Re-run Cell 3 in Colab and click its Connect button.",
+      });
+    }
+    const hasRunningJob = [...relayJobs.values()].some(
+      (j) => j.workerId === workerId && (j.status === "running" || j.status === "queued")
+    );
+    if (Date.now() - worker.lastSeenMs > 90000 && !hasRunningJob) {
+      return res.status(503).json({
+        error: "Colab GPU worker appears paused or disconnected. Check that Cell 3 is still running in Colab.",
+      });
+    }
+
+    const profileId = String(req.body?.profileId || "").trim();
+    const text = String(req.body?.text || "").trim();
+    const language = String(req.body?.language || "auto");
+    const engine = String(req.body?.engine || "auto");
+    const exaggeration = Number(req.body?.exaggeration ?? 0.5);
+    const cfgWeight = Number(req.body?.cfgWeight ?? 0.5);
+    const stylePrompt = String(req.body?.stylePrompt || "").slice(0, 200);
+
+    if (!profileId || !text) {
+      return res.status(400).json({ error: "profileId and text are required." });
+    }
+    if (text.length > 4000) {
+      return res.status(400).json({ error: "Text must be 4,000 characters or fewer." });
+    }
+
+    const profSnap = await adminDb.collection("voiceProfiles").doc(profileId).get();
+    if (!profSnap.exists) {
+      return res.status(404).json({ error: "Voice profile not found." });
+    }
+    const profile = profSnap.data();
+    if (profile.ownerId !== uid) {
+      return res.status(403).json({ error: "You do not have access to this voice profile." });
+    }
+
+    const norm = normalizeText(text, language, 240);
+    const preferredClipLang = norm.targetLanguage === "en" ? "en" : "hi";
+
+    const [hiSnap, enSnap] = await Promise.all([
+      adminDb.collection("voiceClips").doc(`${profileId}_hi`).get(),
+      adminDb.collection("voiceClips").doc(`${profileId}_en`).get(),
+    ]);
+
+    const hiClip =
+      hiSnap.exists && hiSnap.data()?.ownerId === uid
+        ? { id: hiSnap.id, ...hiSnap.data() }
+        : null;
+    const enClip =
+      enSnap.exists && enSnap.data()?.ownerId === uid
+        ? { id: enSnap.id, ...enSnap.data() }
+        : null;
+
+    const chosenClip =
+      preferredClipLang === "en" ? enClip || hiClip : hiClip || enClip;
+
+    if (!chosenClip) {
+      return res.status(400).json({
+        error: "Enroll at least one Hindi or English voice reference clip before generating audio.",
+      });
+    }
+
+    const jobId = crypto.randomBytes(12).toString("hex");
+    const job = {
+      jobId,
+      ownerId: uid,
+      workerId,
+      status: "queued",
+      stage: `Queued on ${worker.gpuName} (${norm.chunks.length} chunk${norm.chunks.length === 1 ? "" : "s"})`,
+      currentChunk: 0,
+      totalChunks: norm.chunks.length,
+      createdAtMs: Date.now(),
+      finishedAtMs: null,
+      payload: {
+        text: norm.normalizedText,
+        chunks: norm.chunks,
+        language: norm.targetLanguage,
+        voice_id: profile.voiceSlug || profileId,
+        engine: engine === "auto" ? worker.engine || profile.preferredEngine || "auto" : engine,
+        ref_audio_b64: chosenClip.audioBase64,
+        ref_text: chosenClip.transcript || "",
+        ref_language: chosenClip.language || preferredClipLang,
+        exaggeration: Math.max(0, Math.min(1, exaggeration)),
+        cfg_weight: Math.max(0, Math.min(1, cfgWeight)),
+        style_prompt: stylePrompt || profile.styleNotes || "",
+      },
+      audioBuffer: null,
+      mimeType: "audio/wav",
+      sampleRate: 48000,
+      durationSec: 0,
+      engineUsed: worker.engine || engine,
+      referenceClipLanguage: chosenClip.language || preferredClipLang,
+      error: null,
+    };
+
+    relayJobs.set(jobId, job);
+    worker.queue.push(jobId);
+    wakeWorkerWaiters(worker);
+
+    return res.status(202).json({
+      jobId,
+      status: "queued",
+      totalChunks: norm.chunks.length,
+      referenceClipLanguage: job.referenceClipLanguage,
+      ...norm,
+    });
+  } catch (err) {
+    return res.status(err.statusCode || 500).json({ error: err.message || "Failed to submit GPU job." });
+  }
+});
+
+app.get("/api/relay/jobs/:jobId", async (req, res) => {
+  try {
+    const decoded = await verifyBearerUser(req);
+    const job = relayJobs.get(req.params.jobId);
+    if (!job) {
+      return res.status(404).json({ error: "Synthesis job not found or expired." });
+    }
+    if (job.ownerId !== decoded.uid) {
+      return res.status(403).json({ error: "Forbidden." });
+    }
+    const elapsedSec = Number(
+      (((job.finishedAtMs || Date.now()) - job.createdAtMs) / 1000).toFixed(1)
+    );
+    return res.json({
+      jobId: job.jobId,
+      status: job.status,
+      stage: job.stage,
+      currentChunk: job.currentChunk,
+      totalChunks: job.totalChunks,
+      elapsedSec,
+      sampleRate: job.sampleRate,
+      durationSec: job.durationSec,
+      engineUsed: job.engineUsed,
+      referenceClipLanguage: job.referenceClipLanguage,
+      mimeType: job.mimeType,
+      error: job.error,
+    });
+  } catch (err) {
+    return res.status(err.statusCode || 500).json({ error: err.message });
+  }
+});
+
+app.get("/api/relay/jobs/:jobId/audio", async (req, res) => {
+  try {
+    const decoded = await verifyBearerUser(req);
+    const job = relayJobs.get(req.params.jobId);
+    if (!job) {
+      return res.status(404).json({ error: "Synthesis job not found or expired." });
+    }
+    if (job.ownerId !== decoded.uid) {
+      return res.status(403).json({ error: "Forbidden." });
+    }
+    if (job.status !== "completed" || !job.audioBuffer) {
+      return res.status(409).json({ error: `Job is '${job.status}', audio not ready.` });
+    }
+    res.setHeader("Content-Type", job.mimeType || "audio/wav");
+    res.setHeader("X-Sample-Rate", String(job.sampleRate));
+    res.setHeader("X-Duration-Sec", String(job.durationSec));
+    res.setHeader("X-Engine", String(job.engineUsed));
+    return res.send(job.audioBuffer);
+  } catch (err) {
+    return res.status(err.statusCode || 500).json({ error: err.message });
+  }
 });
 
 app.post("/api/gpu/health", async (req, res) => {
