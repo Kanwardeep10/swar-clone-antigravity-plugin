@@ -200,6 +200,12 @@ export default function App() {
   const [relayWorkerSecret, setRelayWorkerSecret] = useState("");
   const [relayStatus, setRelayStatus] = useState(null);
   const [isCheckingRelay, setIsCheckingRelay] = useState(false);
+  const [isStoppingGpu, setIsStoppingGpu] = useState(false);
+
+  // Personal Agent API Key state (for Antigravity chat voiceover & Colab Secrets auto-link)
+  const [agentKeyInfo, setAgentKeyInfo] = useState(null);
+  const [freshAgentKey, setFreshAgentKey] = useState("");
+  const [isManagingAgentKey, setIsManagingAgentKey] = useState(false);
 
   // External HTTPS GPU server state (RunPod / local machine; Bearer token kept strictly in memory!)
   const [gpuUrlInput, setGpuUrlInput] = useState("");
@@ -406,18 +412,29 @@ export default function App() {
   }, []);
 
   async function refreshRelayStatus(wid, wsec, activeUser, showBanner = true) {
-    if (!wid || !wsec || !activeUser) return null;
+    if (!activeUser) return null;
     setIsCheckingRelay(true);
     try {
       const idToken = await activeUser.getIdToken();
-      const res = await fetch("/api/relay/status", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${idToken}`,
-        },
-        body: JSON.stringify({ workerId: wid, workerSecret: wsec }),
-      });
+      let res;
+      if (wid && wsec) {
+        res = await fetch("/api/relay/status", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${idToken}`,
+          },
+          body: JSON.stringify({ workerId: wid, workerSecret: wsec }),
+        });
+      } else {
+        res = await fetch("/api/relay/active", {
+          method: "GET",
+          headers: {
+            Accept: "application/json",
+            Authorization: `Bearer ${idToken}`,
+          },
+        });
+      }
       const data = await res.json();
       if (!res.ok) {
         throw new Error(data.error || "Could not check GPU worker status.");
@@ -448,6 +465,128 @@ export default function App() {
     }
   }
 
+  async function loadAgentKeyAndActiveWorker(activeUser) {
+    if (!activeUser) {
+      setAgentKeyInfo(null);
+      setFreshAgentKey("");
+      return;
+    }
+    try {
+      const idToken = await activeUser.getIdToken();
+      const res = await fetch("/api/agent-key", {
+        method: "GET",
+        headers: { Accept: "application/json", Authorization: `Bearer ${idToken}` },
+      });
+      if (!res.ok) return;
+      const data = await res.json();
+      setAgentKeyInfo({
+        hasKey: Boolean(data.hasKey),
+        prefix: data.prefix || "",
+        createdAt: data.createdAt || "",
+      });
+      if (data.activeWorker?.connected && !(relayWorkerId && relayWorkerSecret)) {
+        setRelayStatus(data.activeWorker);
+      }
+    } catch {
+      // Non-fatal background check
+    }
+  }
+
+  async function handleGenerateAgentKey() {
+    const activeUser = await requireSignedInUser();
+    if (!activeUser) return;
+    setIsManagingAgentKey(true);
+    setBanner(null);
+    try {
+      const idToken = await activeUser.getIdToken();
+      const res = await fetch("/api/agent-key", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${idToken}` },
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Could not generate Agent API key.");
+      setFreshAgentKey(data.apiKey);
+      setAgentKeyInfo({
+        hasKey: true,
+        prefix: data.prefix,
+        createdAt: data.createdAt,
+      });
+      setBanner({
+        type: "success",
+        text: "Personal Agent API key generated! Copy it now — for security, it is shown only once.",
+      });
+    } catch (err) {
+      setBanner({ type: "error", text: err?.message || "Failed to generate API key." });
+    } finally {
+      setIsManagingAgentKey(false);
+    }
+  }
+
+  async function handleRevokeAgentKey() {
+    const activeUser = await requireSignedInUser();
+    if (!activeUser) return;
+    setIsManagingAgentKey(true);
+    setBanner(null);
+    try {
+      const idToken = await activeUser.getIdToken();
+      const res = await fetch("/api/agent-key", {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${idToken}` },
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        throw new Error(data.error || "Could not revoke Agent API key.");
+      }
+      setFreshAgentKey("");
+      setAgentKeyInfo({ hasKey: false, prefix: "", createdAt: "" });
+      setBanner({ type: "info", text: "Personal Agent API key revoked." });
+    } catch (err) {
+      setBanner({ type: "error", text: err?.message || "Failed to revoke API key." });
+    } finally {
+      setIsManagingAgentKey(false);
+    }
+  }
+
+  async function handleStopColabGpu() {
+    const activeUser = await requireSignedInUser();
+    if (!activeUser) return;
+    setIsStoppingGpu(true);
+    setBanner(null);
+    try {
+      const idToken = await activeUser.getIdToken();
+      const res = await fetch("/api/relay/disconnect", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({
+          workerId: relayWorkerId || undefined,
+          workerSecret: relayWorkerSecret || undefined,
+          reason: "Stopped from Swar Clone Studio",
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Could not stop Colab GPU.");
+      setRelayWorkerId("");
+      setRelayWorkerSecret("");
+      setRelayStatus(null);
+      try {
+        window.sessionStorage.removeItem("swar_relay_worker");
+      } catch {
+        // Ignore
+      }
+      setBanner({
+        type: "success",
+        text: data.message || "Shutdown signal sent! Colab will release your GPU shortly.",
+      });
+    } catch (err) {
+      setBanner({ type: "error", text: err?.message || "Failed to send stop signal." });
+    } finally {
+      setIsStoppingGpu(false);
+    }
+  }
+
   function handleDisconnectRelay() {
     setRelayWorkerId("");
     setRelayWorkerSecret("");
@@ -457,15 +596,22 @@ export default function App() {
     } catch {
       // Ignore
     }
-    setBanner({ type: "info", text: "Disconnected Colab GPU worker session." });
+    setBanner({ type: "info", text: "Unlinked Colab GPU session from this browser tab." });
   }
 
   useEffect(() => {
-    if (!user || !relayWorkerId || !relayWorkerSecret) return;
-    refreshRelayStatus(relayWorkerId, relayWorkerSecret, user, true);
+    if (!user) {
+      setAgentKeyInfo(null);
+      setFreshAgentKey("");
+      return;
+    }
+    loadAgentKeyAndActiveWorker(user);
+    if (relayWorkerId && relayWorkerSecret) {
+      refreshRelayStatus(relayWorkerId, relayWorkerSecret, user, true);
+    }
   }, [user, relayWorkerId, relayWorkerSecret]);
 
-  const hasRelayWorker = Boolean(relayWorkerId && relayWorkerSecret);
+  const hasRelayWorker = Boolean((relayWorkerId && relayWorkerSecret) || relayStatus?.connected);
 
   const selectedProfile = useMemo(
     () => profiles.find((p) => p.id === selectedProfileId) || null,
@@ -827,8 +973,9 @@ export default function App() {
             ...relayAuthHeaders,
           },
           body: JSON.stringify({
-            workerId: relayWorkerId,
-            workerSecret: relayWorkerSecret,
+            ...(relayWorkerId && relayWorkerSecret
+              ? { workerId: relayWorkerId, workerSecret: relayWorkerSecret }
+              : { useActiveWorker: true }),
             profileId: selectedProfile.id,
             text: scriptText,
             language,
@@ -1787,31 +1934,45 @@ lora:
                       {selectedProfile?.hasEnClip ? "Enrolled" : "Optional / Recommended"}
                     </span>
                   </li>
-                  <li className="flex items-center justify-between rounded-lg bg-zinc-950/80 px-3 py-2">
-                    <span className="text-zinc-400">GPU Inference Server</span>
-                    <span
-                      className={
-                        relayStatus?.connected
-                          ? "font-semibold text-emerald-400"
+                  <li className="rounded-lg bg-zinc-950/80 px-3 py-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-zinc-400">GPU Inference Server</span>
+                      <span
+                        className={
+                          relayStatus?.connected
+                            ? "font-semibold text-emerald-400"
+                            : hasRelayWorker && relayStatus?.connected === false
+                              ? "font-semibold text-amber-400"
+                              : hasRelayWorker || gpuUrlInput || selectedProfile?.remoteGpuUrl
+                                ? "font-semibold text-emerald-400"
+                                : "text-amber-400"
+                        }
+                      >
+                        {relayStatus?.connected
+                          ? `Live (${relayStatus.gpuName || "GPU"})`
                           : hasRelayWorker && relayStatus?.connected === false
-                            ? "font-semibold text-amber-400"
-                            : hasRelayWorker || gpuUrlInput || selectedProfile?.remoteGpuUrl
-                              ? "font-semibold text-emerald-400"
-                              : "text-amber-400"
-                      }
-                    >
-                      {relayStatus?.connected
-                        ? `Live (${relayStatus.gpuName || "GPU"})`
-                        : hasRelayWorker && relayStatus?.connected === false
-                          ? "Paused (Check Colab)"
-                          : hasRelayWorker
-                            ? "Colab Linked"
-                            : gpuHealthResult?.connected
-                              ? "Live (Verified)"
-                              : gpuUrlInput || selectedProfile?.remoteGpuUrl
-                                ? "Configured"
-                                : "Connect GPU"}
-                    </span>
+                            ? "Paused (Check Colab)"
+                            : hasRelayWorker
+                              ? "Colab Linked"
+                              : gpuHealthResult?.connected
+                                ? "Live (Verified)"
+                                : gpuUrlInput || selectedProfile?.remoteGpuUrl
+                                  ? "Configured"
+                                  : "Connect GPU"}
+                      </span>
+                    </div>
+                    {relayStatus?.connected && (
+                      <div className="mt-2 flex items-center justify-end border-t border-zinc-800/80 pt-2">
+                        <button
+                          type="button"
+                          onClick={handleStopColabGpu}
+                          disabled={isStoppingGpu}
+                          className="rounded-md border border-rose-500/30 bg-rose-500/10 px-2.5 py-1 text-[11px] font-medium text-rose-300 transition hover:bg-rose-500/20 disabled:opacity-50"
+                        >
+                          {isStoppingGpu ? "Stopping Colab GPU..." : "Stop Colab GPU (Save Units)"}
+                        </button>
+                      </div>
+                    )}
                   </li>
                 </ul>
               </div>
@@ -2276,15 +2437,30 @@ lora:
                 <strong className="text-zinc-200">Runtime → Change runtime type → T4 GPU</strong>, then{" "}
                 <strong className="text-zinc-200">Run all</strong>). Cell 3 connects directly to Studio over HTTPS and displays a 1-click button — no tunnels or URL pasting needed.
               </p>
-              <a
-                href={colabNotebookUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="mb-4 inline-flex items-center gap-2 rounded-xl bg-amber-400 px-4 py-2 text-xs font-semibold text-zinc-950 transition hover:bg-amber-300"
-              >
-                Open in Google Colab (Free T4 GPU)
-                <ExternalLink className="h-3.5 w-3.5" />
-              </a>
+              <div className="mb-4 flex flex-wrap items-center gap-2">
+                <a
+                  href={colabNotebookUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-2 rounded-xl bg-amber-400 px-4 py-2 text-xs font-semibold text-zinc-950 transition hover:bg-amber-300"
+                >
+                  Open in Google Colab (Free T4 / L4 GPU)
+                  <ExternalLink className="h-3.5 w-3.5" />
+                </a>
+                <button
+                  type="button"
+                  disabled={isCheckingRelay}
+                  onClick={async () => {
+                    const activeUser = await requireSignedInUser();
+                    if (activeUser) {
+                      refreshRelayStatus(relayWorkerId, relayWorkerSecret, activeUser, true);
+                    }
+                  }}
+                  className="rounded-xl border border-zinc-700 bg-zinc-800 px-3 py-2 text-xs font-medium text-zinc-200 transition hover:bg-zinc-700 disabled:opacity-50"
+                >
+                  {isCheckingRelay ? "Checking GPU..." : "Check Linked GPU"}
+                </button>
+              </div>
 
               {hasRelayWorker && (
                 <div
@@ -2300,26 +2476,23 @@ lora:
                         ? "Colab GPU Worker Connected (Direct HTTPS)"
                         : "Colab GPU Worker Paused or Offline"}
                     </div>
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        disabled={isCheckingRelay}
-                        onClick={async () => {
-                          const activeUser = await requireSignedInUser();
-                          if (activeUser) {
-                            refreshRelayStatus(relayWorkerId, relayWorkerSecret, activeUser, true);
-                          }
-                        }}
-                        className="rounded-lg border border-current/30 px-2.5 py-1 text-[11px] font-medium hover:bg-white/10 disabled:opacity-50"
-                      >
-                        {isCheckingRelay ? "Checking..." : "Refresh Status"}
-                      </button>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {relayStatus?.connected && (
+                        <button
+                          type="button"
+                          disabled={isStoppingGpu}
+                          onClick={handleStopColabGpu}
+                          className="rounded-lg border border-rose-400/40 bg-rose-500/20 px-2.5 py-1 text-[11px] font-semibold text-rose-100 hover:bg-rose-500/30 disabled:opacity-50"
+                        >
+                          {isStoppingGpu ? "Stopping..." : "Stop Colab GPU"}
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={handleDisconnectRelay}
                         className="rounded-lg border border-current/30 px-2.5 py-1 text-[11px] font-medium hover:bg-white/10"
                       >
-                        Disconnect
+                        Unlink Tab
                       </button>
                     </div>
                   </div>
@@ -2391,11 +2564,80 @@ lora:
             {/* Connect to Antigravity */}
             <section className="rounded-2xl border border-zinc-800 bg-zinc-900/60 p-5">
               <h2 className="mb-2 text-base font-semibold text-white">
-                Use Inside Antigravity
+                Use Inside Antigravity (Auto-Voiceover &amp; Auto-Disconnect)
               </h2>
               <p className="mb-4 text-xs leading-relaxed text-zinc-400">
-                Use the hosted MCP endpoint from any device (Web, Mobile, Desktop) or install the full local plugin from GitHub.
+                Let Antigravity generate voiceovers in your voice, save them to Google Drive, and automatically shut down your Colab GPU when finished.
               </p>
+
+              {/* Personal Agent API Key Manager */}
+              <div className="mb-5 rounded-xl border border-indigo-500/30 bg-indigo-950/20 p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="text-xs font-semibold text-indigo-200">
+                      Personal Agent API Key
+                    </div>
+                    <p className="mt-0.5 text-[11px] text-zinc-400">
+                      Save once in Colab Secrets as{" "}
+                      <code className="rounded bg-zinc-900 px-1 py-0.5 text-amber-300">
+                        SWAR_STUDIO_API_KEY
+                      </code>{" "}
+                      and in Antigravity so Colab auto-links with zero button clicks.
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={isManagingAgentKey}
+                      onClick={handleGenerateAgentKey}
+                      className="rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-indigo-500 disabled:opacity-50"
+                    >
+                      {isManagingAgentKey
+                        ? "Working..."
+                        : agentKeyInfo?.hasKey
+                          ? "Rotate Key"
+                          : "Generate Key"}
+                    </button>
+                    {agentKeyInfo?.hasKey && (
+                      <button
+                        type="button"
+                        disabled={isManagingAgentKey}
+                        onClick={handleRevokeAgentKey}
+                        className="rounded-lg border border-rose-500/40 px-2.5 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/10 disabled:opacity-50"
+                      >
+                        Revoke
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {freshAgentKey && (
+                  <div className="mt-3 rounded-lg border border-emerald-500/40 bg-zinc-950 p-3">
+                    <div className="mb-1.5 flex items-center justify-between text-[11px]">
+                      <span className="font-semibold text-emerald-300">
+                        Copy Now (Shown Once)
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => copyText(freshAgentKey, "Studio API Key")}
+                        className="inline-flex items-center gap-1 rounded bg-emerald-500/20 px-2 py-0.5 font-semibold text-emerald-200 hover:bg-emerald-500/30"
+                      >
+                        <Copy className="h-3 w-3" /> Copy Key
+                      </button>
+                    </div>
+                    <code className="block break-all font-mono text-[11px] text-amber-300">
+                      {freshAgentKey}
+                    </code>
+                  </div>
+                )}
+
+                {!freshAgentKey && agentKeyInfo?.hasKey && (
+                  <div className="mt-2.5 flex items-center justify-between rounded-lg bg-zinc-950/70 px-3 py-2 font-mono text-[11px] text-zinc-300">
+                    <span>Active key: {agentKeyInfo.prefix}••••••••••••••••</span>
+                    <span className="text-emerald-400">Active</span>
+                  </div>
+                )}
+              </div>
 
               <div className="space-y-4">
                 <div>
