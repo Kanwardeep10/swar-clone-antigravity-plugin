@@ -80,3 +80,24 @@ micro-inflections:
 3. Once trained on a local or Colab GPU, call
    `attach_lora_checkpoint(voice_id="my_voice", engine="voxcpm2", checkpoint_path="...")`.
    Subsequent `speak` calls automatically load the LoRA weights.
+
+## 5. Zero-Click Headless Google Colab CLI Mode (Google AI Pro / Colab Pro)
+
+If the user has official `google-colab-cli` (`command -v colab`) authenticated
+locally on macOS, Linux, or Windows WSL2 and wants **zero browser clicks**
+(`colab new` → synthesize → download → `colab stop`):
+
+1. Verify with `python3 "${PLUGIN_ROOT}/scripts/colab_cli_voiceover.py" check`.
+2. Run a one-shot generation using either their enrolled Studio voice or a local reference WAV:
+   ```bash
+   python3 "${PLUGIN_ROOT}/scripts/colab_cli_voiceover.py" speak \
+     --studio-voice "My Voice v2" \
+     --language en \
+     --text "Your script here..." \
+     --out voiceover.wav
+   ```
+   - Defaults to `--gpu T4` (boots in ~4s, ~1.1 CCU/hr, avoids CLI 30s timeout on paid GPUs).
+   - Always tears down the Colab VM in a `finally:` block (`colab stop`) unless `--keep` is explicitly passed for multi-clip batches.
+   - Always confirm `colab sessions` shows zero lingering VMs after batch runs.
+3. For full one-time setup steps, refer to [docs/HEADLESS_COLAB_CLI_SETUP.md](../../docs/HEADLESS_COLAB_CLI_SETUP.md).
+
