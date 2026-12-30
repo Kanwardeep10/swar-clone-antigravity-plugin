@@ -1,0 +1,88 @@
+"""VoxCPM2 engine adapter (Apache-2.0 license, 48 kHz + LoRA fine-tuning).
+
+Supports:
+  - Ultimate Hi-Fi Cloning (reference audio + exact transcript)
+  - Controllable Voice Cloning (reference audio + optional style instruction)
+  - Fine-tuned LoRA weights (`lora_weights_path`) for ~98% speaker similarity
+"""
+
+from __future__ import annotations
+
+import importlib.util
+from pathlib import Path
+from typing import Any
+
+from ..config import SwarConfig
+from .base import SynthesisRequest, TTSEngine
+
+
+class VoxCPM2Engine(TTSEngine):
+    """Adapter around OpenBMB's Apache-2.0 VoxCPM2 (`pip install voxcpm`)."""
+
+    name = "voxcpm2"
+
+    def __init__(self, config: SwarConfig) -> None:
+        self.config = config
+        self._models: dict[str, Any] = {}
+
+    def is_available(self) -> bool:
+        return importlib.util.find_spec("voxcpm") is not None
+
+    def _load(self, lora_path: Path | None = None) -> Any:
+        cache_key = str(lora_path.resolve()) if lora_path else "__base__"
+        if cache_key in self._models:
+            return self._models[cache_key]
+
+        try:
+            from voxcpm import VoxCPM  # type: ignore
+        except ImportError as exc:
+            raise RuntimeError(
+                "VoxCPM2 is not installed. Run:\n"
+                "  python scripts/install_engine.py --engine voxcpm2"
+            ) from exc
+
+        kwargs: dict[str, Any] = {
+            "load_denoiser": bool(self.config.voxcpm2_load_denoiser),
+        }
+        if lora_path is not None:
+            kwargs["lora_weights_path"] = str(lora_path)
+
+        model = VoxCPM.from_pretrained(self.config.voxcpm2_model_id, **kwargs)
+        self._models[cache_key] = model
+        return model
+
+    def synthesize_chunk(self, req: SynthesisRequest, out_wav: Path) -> tuple[Path, int]:
+        import soundfile as sf  # type: ignore
+
+        model = self._load(lora_path=req.lora_path)
+
+        # Map 0..1 cfg_weight into VoxCPM2's typical 1.5..3.0 cfg_value range
+        cfg_value = round(1.5 + max(0.0, min(1.0, float(req.cfg_weight))) * 1.5, 2)
+        text = req.text
+        if req.style_prompt.strip() and not text.startswith("("):
+            text = f"({req.style_prompt.strip()}){text}"
+
+        kwargs: dict[str, Any] = {
+            "text": text,
+            "cfg_value": cfg_value,
+            "inference_timesteps": 10,
+        }
+        if req.seed is not None:
+            kwargs["seed"] = int(req.seed)
+
+        if req.lora_path is None:
+            ref_str = str(req.ref_audio_path)
+            if req.ref_text.strip():
+                # Ultimate Hi-Fi cloning: pass same clip to both reference & prompt
+                kwargs["reference_wav_path"] = ref_str
+                kwargs["prompt_wav_path"] = ref_str
+                kwargs["prompt_text"] = req.ref_text.strip()
+            else:
+                # Controllable isolated reference cloning (no transcript required)
+                kwargs["reference_wav_path"] = ref_str
+
+        wav = model.generate(**kwargs)
+        sr = int(getattr(getattr(model, "tts_model", None), "sample_rate", 48000))
+        out_wav.parent.mkdir(parents=True, exist_ok=True)
+        sf.write(str(out_wav), wav, sr)
+        return out_wav, sr

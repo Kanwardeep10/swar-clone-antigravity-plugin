@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "voice-clone": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/scripts/launch_mcp.mjs"
+      ],
+      "timeoutSeconds": 600
+    }
+  }
+}
