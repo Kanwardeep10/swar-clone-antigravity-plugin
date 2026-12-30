@@ -15,7 +15,9 @@ import argparse
 import base64
 import hmac
 import os
+import sys
 import tempfile
+import traceback
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +35,7 @@ def create_app(
     data_dir: Path | None = None,
     api_token: str | None = None,
     custom_engine: TTSEngine | None = None,
+    preload_engine: str = "",
 ) -> Any:
     """Create and configure the FastAPI application."""
     try:
@@ -89,6 +92,17 @@ def create_app(
             )
         return eng
 
+    if preload_engine and custom_engine is None:
+        try:
+            eng = _get_engine(preload_engine, "en")
+            if hasattr(eng, "warmup"):
+                print(f"[swar-clone-server] Preloading {eng.name} onto GPU...", flush=True)
+                eng.warmup()
+                print(f"[swar-clone-server] {eng.name} preloaded and ready!", flush=True)
+        except Exception as exc:
+            print(f"[swar-clone-server] Warning during preload: {exc}", file=sys.stderr, flush=True)
+            traceback.print_exc()
+
     @app.get("/health")
     def health() -> dict[str, Any]:
         return {
@@ -96,6 +110,7 @@ def create_app(
             "version": __version__,
             "hardware": detect_hardware(),
             "engines": detect_installed_engines(cfg),
+            "loaded_engines": list(engine_cache.keys()),
             "auth_enabled": bool(expected_token),
         }
 
@@ -105,7 +120,7 @@ def create_app(
         return {"count": len(voices), "voices": voices}
 
     @app.post("/v1/voices", dependencies=[Depends(verify_auth)])
-    async def enroll_voice_api(payload: dict[str, Any]) -> dict[str, Any]:
+    def enroll_voice_api(payload: dict[str, Any]) -> dict[str, Any]:
         voice_id = str(payload.get("voice_id", "")).strip()
         audio_b64 = str(payload.get("audio_b64", "")).strip()
         language = str(payload.get("language", "hi")).strip().lower()
@@ -136,7 +151,7 @@ def create_app(
         return {"voice_id": voice_id, "deleted": store.delete_voice(voice_id)}
 
     @app.post("/v1/clone/speak", dependencies=[Depends(verify_auth)], response_model=None)
-    async def clone_speak(payload: dict[str, Any]) -> Any:
+    def clone_speak(payload: dict[str, Any]) -> Any:
         text = str(payload.get("text", "")).strip()
         if not text:
             raise HTTPException(status_code=400, detail="'text' is required.")
@@ -157,47 +172,56 @@ def create_app(
         ref_text = str(payload.get("ref_text", ""))
         ref_lang = str(payload.get("ref_language", target_lang))
 
-        with tempfile.TemporaryDirectory(prefix="swar_remote_") as tmp_str:
-            tmp_dir = Path(tmp_str)
-            if ref_b64:
-                ref_path = tmp_dir / "ref.wav"
-                ref_path.write_bytes(base64.b64decode(ref_b64))
-            else:
-                try:
-                    profile = store.get_voice(voice_id)
-                except FileNotFoundError as exc:
-                    raise HTTPException(status_code=404, detail=str(exc)) from exc
-                clip = profile.select_clip_for_language(target_lang)
-                ref_path = Path(clip.audio_path)
-                if not ref_text:
-                    ref_text = clip.transcript
-                ref_lang = clip.language
+        try:
+            with tempfile.TemporaryDirectory(prefix="swar_remote_") as tmp_str:
+                tmp_dir = Path(tmp_str)
+                if ref_b64:
+                    ref_path = tmp_dir / "ref.wav"
+                    ref_path.write_bytes(base64.b64decode(ref_b64))
+                else:
+                    try:
+                        profile = store.get_voice(voice_id)
+                    except FileNotFoundError as exc:
+                        raise HTTPException(status_code=404, detail=str(exc)) from exc
+                    clip = profile.select_clip_for_language(target_lang)
+                    ref_path = Path(clip.audio_path)
+                    if not ref_text:
+                        ref_text = clip.transcript
+                    ref_lang = clip.language
 
-            chunk_wavs: list[Path] = []
-            sr = 24000
-            for idx, chunk in enumerate(chunks):
-                chunk_out = tmp_dir / f"c_{idx:04d}.wav"
-                req = SynthesisRequest(
-                    text=chunk,
-                    language=target_lang,
-                    voice_id=voice_id,
-                    ref_audio_path=ref_path,
-                    ref_text=ref_text,
-                    ref_language=ref_lang,
-                    exaggeration=float(payload.get("exaggeration", 0.5)),
-                    cfg_weight=float(payload.get("cfg_weight", 0.5)),
-                    style_prompt=str(payload.get("style_prompt", "")),
-                    seed=int(payload["seed"]) if payload.get("seed") is not None else None,
-                )
-                wav_p, sr = engine.synthesize_chunk(req, chunk_out)
-                chunk_wavs.append(wav_p)
+                chunk_wavs: list[Path] = []
+                sr = 24000
+                for idx, chunk in enumerate(chunks):
+                    chunk_out = tmp_dir / f"c_{idx:04d}.wav"
+                    req = SynthesisRequest(
+                        text=chunk,
+                        language=target_lang,
+                        voice_id=voice_id,
+                        ref_audio_path=ref_path,
+                        ref_text=ref_text,
+                        ref_language=ref_lang,
+                        exaggeration=float(payload.get("exaggeration", 0.5)),
+                        cfg_weight=float(payload.get("cfg_weight", 0.5)),
+                        style_prompt=str(payload.get("style_prompt", "")),
+                        seed=int(payload["seed"]) if payload.get("seed") is not None else None,
+                    )
+                    wav_p, sr = engine.synthesize_chunk(req, chunk_out)
+                    chunk_wavs.append(wav_p)
 
-            stitched = tmp_dir / "stitched.wav"
-            _, sr, duration_sec = stitch_wav_files(chunk_wavs, stitched)
-            fmt = str(payload.get("response_format", "wav")).lower()
-            final_file = tmp_dir / f"final.{fmt}"
-            export_audio_format(stitched, final_file, audio_format=fmt)
-            audio_bytes = final_file.read_bytes()
+                stitched = tmp_dir / "stitched.wav"
+                _, sr, duration_sec = stitch_wav_files(chunk_wavs, stitched)
+                fmt = str(payload.get("response_format", "wav")).lower()
+                final_file = tmp_dir / f"final.{fmt}"
+                export_audio_format(stitched, final_file, audio_format=fmt)
+                audio_bytes = final_file.read_bytes()
+        except HTTPException:
+            raise
+        except Exception as exc:
+            traceback.print_exc()
+            raise HTTPException(
+                status_code=500,
+                detail=f"{engine.name} synthesis error: {exc}",
+            ) from exc
 
         if payload.get("return_json"):
             return JSONResponse(
@@ -221,7 +245,7 @@ def create_app(
         )
 
     @app.post("/v1/audio/speech", dependencies=[Depends(verify_auth)], response_model=None)
-    async def openai_compatible_speech(payload: dict[str, Any]) -> Any:
+    def openai_compatible_speech(payload: dict[str, Any]) -> Any:
         """OpenAI-compatible /v1/audio/speech endpoint for drop-in client integration."""
         voice = str(payload.get("voice", "")).strip()
         text = str(payload.get("input", "")).strip()
@@ -256,7 +280,7 @@ def create_app(
         )
 
     @app.post("/mcp", dependencies=[Depends(verify_auth)], response_model=None)
-    async def streamable_http_mcp(body: Any = Body(...)) -> Any:
+    def streamable_http_mcp(body: Any = Body(...)) -> Any:
         """Streamable HTTP MCP endpoint (MCP 2025-03-26) for remote Antigravity sessions."""
         if isinstance(body, list):
             responses = []
@@ -285,12 +309,21 @@ def main() -> None:
         help="Optional Bearer token (or set SWAR_SERVER_TOKEN env var)",
     )
     parser.add_argument("--data-dir", default="", help="Optional data directory override")
+    parser.add_argument(
+        "--preload",
+        default="",
+        help="Optional engine name to eagerly load into GPU memory at startup (e.g., voxcpm2).",
+    )
     args = parser.parse_args()
 
     import uvicorn  # type: ignore
 
     data_dir = Path(args.data_dir).expanduser().resolve() if args.data_dir else None
-    app = create_app(data_dir=data_dir, api_token=args.token)
+    app = create_app(
+        data_dir=data_dir,
+        api_token=args.token,
+        preload_engine=args.preload,
+    )
     uvicorn.run(app, host=args.host, port=args.port)
 
 

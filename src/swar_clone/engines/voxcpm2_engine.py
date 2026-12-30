@@ -47,6 +47,10 @@ class VoxCPM2Engine(TTSEngine):
     def is_available(self) -> bool:
         return importlib.util.find_spec("voxcpm") is not None
 
+    def warmup(self) -> None:
+        """Eagerly load base VoxCPM2 weights into GPU memory at server startup."""
+        self._load(lora_path=None)
+
     def _load(self, lora_path: Path | None = None) -> Any:
         cache_key = str(lora_path.resolve()) if lora_path else "__base__"
         if cache_key in self._models:
@@ -77,6 +81,7 @@ class VoxCPM2Engine(TTSEngine):
         return model
 
     def synthesize_chunk(self, req: SynthesisRequest, out_wav: Path) -> tuple[Path, int]:
+        import numpy as np  # type: ignore
         import soundfile as sf  # type: ignore
 
         model = self._load(lora_path=req.lora_path)
@@ -107,7 +112,11 @@ class VoxCPM2Engine(TTSEngine):
                 kwargs["reference_wav_path"] = ref_str
 
         wav = model.generate(**kwargs)
+        if hasattr(wav, "detach"):
+            wav = wav.detach().cpu().numpy()
+        wav_arr = np.asarray(wav, dtype=np.float32).squeeze()
+
         sr = int(getattr(getattr(model, "tts_model", None), "sample_rate", 48000))
         out_wav.parent.mkdir(parents=True, exist_ok=True)
-        sf.write(str(out_wav), wav, sr)
+        sf.write(str(out_wav), wav_arr, sr, subtype="PCM_16")
         return out_wav, sr
