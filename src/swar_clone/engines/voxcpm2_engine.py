@@ -57,6 +57,8 @@ class VoxCPM2Engine(TTSEngine):
             return self._models[cache_key]
 
         try:
+            import gc
+            import torch  # type: ignore
             from voxcpm import VoxCPM  # type: ignore
         except ImportError as exc:
             raise RuntimeError(
@@ -71,11 +73,38 @@ class VoxCPM2Engine(TTSEngine):
         if lora_path is not None:
             kwargs["lora_weights_path"] = str(lora_path)
 
+        def _do_load() -> Any:
+            try:
+                return VoxCPM.from_pretrained(self.config.voxcpm2_model_id, **kwargs)
+            except TypeError:
+                fallback_kwargs = dict(kwargs)
+                fallback_kwargs.pop("optimize", None)
+                return VoxCPM.from_pretrained(self.config.voxcpm2_model_id, **fallback_kwargs)
+
+        # VoxCPM2 (2.3B params) allocates ~9.2 GB in default FP32 on CPU and then
+        # casts to BF16 (+4.6 GB = ~13.8 GB peak), which triggers Linux OOM (-9) on
+        # 12.7 GB free Google Colab T4 VMs. Creating the skeleton directly in bfloat16
+        # cuts peak CPU RAM in half (~4.6 GB) before weights move to GPU VRAM.
+        prev_dtype = torch.get_default_dtype()
+        use_bf16_init = torch.cuda.is_available() and prev_dtype == torch.float32
+        if use_bf16_init:
+            torch.set_default_dtype(torch.bfloat16)
         try:
-            model = VoxCPM.from_pretrained(self.config.voxcpm2_model_id, **kwargs)
-        except TypeError:
-            kwargs.pop("optimize", None)
-            model = VoxCPM.from_pretrained(self.config.voxcpm2_model_id, **kwargs)
+            try:
+                model = _do_load()
+            except (RuntimeError, TypeError):
+                if not use_bf16_init:
+                    raise
+                torch.set_default_dtype(prev_dtype)
+                use_bf16_init = False
+                gc.collect()
+                model = _do_load()
+        finally:
+            if use_bf16_init:
+                torch.set_default_dtype(prev_dtype)
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
 
         self._models[cache_key] = model
         return model
