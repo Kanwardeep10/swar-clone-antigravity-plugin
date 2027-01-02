@@ -1,22 +1,27 @@
 # Zero-Click Headless Google Colab Voiceovers (Google AI Pro — $0 Extra)
 
-Use Google's official [`google-colab-cli`](https://github.com/googlecolab/google-colab-cli) with **Antigravity Desktop / CLI** on macOS, Linux, or Windows WSL2 so Antigravity can **automatically start a Colab GPU, generate your cloned voiceover, download the 48 kHz WAV/MP3, and immediately shut down the GPU** using your existing **200 CCU/month Google AI Pro** quota — with **zero browser tabs and zero clicks**.
+Use Google's official [`google-colab-cli`](https://github.com/googlecolab/google-colab-cli) with **Antigravity Desktop / CLI** on macOS, Linux, or Windows (native PowerShell or WSL2) so Antigravity can **automatically start a Colab GPU, generate your cloned voiceover, download the 48 kHz WAV/MP3, and immediately shut down the GPU** using your existing **200 CCU/month Google AI Pro** quota — with **zero browser tabs and zero clicks**.
 
 ---
 
 ## Step 1 — Prerequisites
 
 - **macOS** (Terminal) or **Linux** (Terminal)
-- **Windows:** Install WSL2 Ubuntu first in PowerShell (Admin):
+- **Windows (Native PowerShell — Recommended):**
+  Install Python 3.12 (and optionally FFmpeg for `.mp3` export):
   ```powershell
-  wsl --install -d Ubuntu
+  winget install -e --id Python.Python.3.12
+  winget install -e --id Gyan.FFmpeg
   ```
-  Reboot if prompted, open the **Ubuntu** terminal, and run all commands below inside Ubuntu.
+  Open a fresh PowerShell window so `python` and `ffmpeg` are on `PATH`.
+  *(Alternatively, you can also run everything inside WSL2 Ubuntu via `wsl --install -d Ubuntu`.)*
 - **Antigravity Desktop or CLI (`agy`)** installed on your computer.
 
 ---
 
-## Step 2 — Clone & Run the 1-Command Setup
+## Step 2 — Install `google-colab-cli` & the Swar Clone Plugin
+
+### macOS / Linux / WSL2 (1-Command Setup)
 
 ```bash
 git clone https://github.com/Kanwardeep10/swar-clone-antigravity-plugin.git
@@ -30,6 +35,15 @@ This installs:
 3. The **Swar Clone** Antigravity plugin (`agy plugin install`)
 
 *(Prefer plain `pip` instead of `uv`? Run `pip install google-colab-cli keyrings.alt`.)*
+
+### Windows (Native PowerShell)
+
+```powershell
+pip install --upgrade google-colab-cli keyrings.alt
+git clone https://github.com/Kanwardeep10/swar-clone-antigravity-plugin.git "$env:USERPROFILE\.gemini\config\plugins\swar-clone"
+```
+
+After installing Python, `ffmpeg`, and `google-colab-cli`, **restart Antigravity once** so it picks up the updated Windows `PATH`.
 
 ---
 
@@ -119,4 +133,4 @@ python3 scripts/colab_cli_voiceover.py speak \
   colab sessions
   python3 scripts/colab_cli_voiceover.py stop
   ```
-- **Inside Antigravity Desktop / CLI:** Just open your project in Antigravity Desktop (on the same Mac/Linux/WSL2 machine) and say *"Generate a Hindi/English voiceover for this script in My Voice v2 and save it as `intro.wav`"* — Antigravity automatically detects `colab` on `PATH` and runs the entire zero-click pipeline for you!
+- **Inside Antigravity Desktop / CLI:** Just open Antigravity Desktop (on the same macOS/Linux/Windows machine) and say *"Generate a Hindi/English voiceover for this script in My Voice v2 and save it as `intro.wav`"* — Antigravity automatically detects `colab` on `PATH` and runs the entire zero-click pipeline for you!

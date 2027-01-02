@@ -9,17 +9,26 @@ Generate 48 kHz cloned voiceovers in the user's enrolled voice via **Swar Clone 
 
 ## Mode Selection (Automatic)
 
-1. **Check for local `google-colab-cli` first (Antigravity Desktop / CLI on Mac, Linux, or Windows WSL2):**
-   - Run `command -v colab`.
+1. **Check for local `google-colab-cli` first (Antigravity Desktop / CLI on macOS, Linux, or Windows — native PowerShell or WSL2):**
+   - Check if `colab` is on `PATH` (`command -v colab` on macOS/Linux/WSL2, or `Get-Command colab` on Windows PowerShell).
    - If `colab` IS available and authenticated (`colab usage` succeeds), prefer **Zero-Click Headless Colab Mode**:
-     ```bash
-     python3 "${PLUGIN_ROOT:-.}/scripts/colab_cli_voiceover.py" speak \
-       --studio-voice "My Voice v2" \
-       --language auto \
-       --text "..." \
-       --out voiceover.wav
-     ```
-     This automatically runs `colab new -s swar_vo --gpu T4` → loads `VoxCPM2` → generates & downloads the WAV/MP3 → guarantees `colab stop -s swar_vo` in `finally:` with **zero browser clicks**. For multi-clip batches, pass `--keep` on earlier clips, `--reuse-session` on subsequent clips, and omit `--keep` on the final clip (then verify `colab sessions` is empty).
+     - **macOS / Linux / WSL2:**
+       ```bash
+       python3 "${PLUGIN_ROOT:-.}/scripts/colab_cli_voiceover.py" speak \
+         --studio-voice "My Voice v2" \
+         --language auto \
+         --text "..." \
+         --out voiceover.wav
+       ```
+     - **Windows PowerShell (native):**
+       ```powershell
+       python "$env:USERPROFILE\.gemini\config\plugins\swar-clone\scripts\colab_cli_voiceover.py" speak `
+         --studio-voice "My Voice v2" `
+         --language auto `
+         --text "..." `
+         --out voiceover.wav
+       ```
+     This automatically runs `colab new -s swar_vo --gpu T4` → loads `VoxCPM2` (with `--timeout 600` on `colab exec` so cold starts never hit the 30s default timeout) → generates & downloads the WAV/MP3 → guarantees `colab stop -s swar_vo` in `finally:` with **zero browser clicks**. For multi-clip batches, pass `--keep` on earlier clips, `--reuse-session` on subsequent clips, and omit `--keep` on the final clip (then verify `colab sessions` is empty).
    - For first-time local setup instructions, read [docs/HEADLESS_COLAB_CLI_SETUP.md](../../docs/HEADLESS_COLAB_CLI_SETUP.md).
 2. **Otherwise (Remote Web / Mobile Antigravity chat without local `colab` CLI):** Follow Steps 1–4 below using the Studio Relay API.
 

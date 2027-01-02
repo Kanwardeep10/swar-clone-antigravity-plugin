@@ -499,7 +499,7 @@ def cmd_speak(args: argparse.Namespace) -> None:
                     encoding="utf-8",
                 )
 
-                exec_cmd = _colab_base_cmd(colab_bin, args.auth) + ["exec", "-s", session, "-f", str(worker_script)]
+                exec_cmd = _colab_base_cmd(colab_bin, args.auth) + ["exec", "-s", session, "--timeout", str(max(args.timeout, 600)), "-f", str(worker_script)]
                 print("[local] Booting VoxCPM2 one-shot worker on Colab GPU...", file=sys.stderr, flush=True)
                 worker_proc = subprocess.Popen(exec_cmd, stdout=sys.stderr, stderr=sys.stderr)
 
@@ -608,7 +608,7 @@ def cmd_speak(args: argparse.Namespace) -> None:
                 _run_colab(colab_bin, args.auth, ["upload", "-s", session, str(job_file), "/content/swar_job.json"])
 
                 print(f"[local] Running {args.engine} synthesis on Colab {args.gpu}...", file=sys.stderr, flush=True)
-                _run_colab(colab_bin, args.auth, ["exec", "-s", session, "-f", str(synth_script)])
+                _run_colab(colab_bin, args.auth, ["exec", "-s", session, "--timeout", str(max(args.timeout, 600)), "-f", str(synth_script)])
 
                 dl_wav = tmp_dir / "swar_out.wav"
                 dl_meta = tmp_dir / "swar_meta.json"
